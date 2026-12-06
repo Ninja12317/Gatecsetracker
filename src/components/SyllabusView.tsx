@@ -12,6 +12,7 @@ import {
 import type { SubjectId, Subtopic, SubtopicProgress, TopicStatus } from '../types';
 import { GATE_2027_SYLLABUS, SUBJECT_MAP } from '../data/syllabus';
 import { computeSubjectMastery, needsSpacedRevision } from '../utils/gateMath';
+import type { CopilotPageContext } from '../utils/gateCopilotUtils';
 
 interface SyllabusViewProps {
   progress: Record<string, SubtopicProgress>;
@@ -22,6 +23,7 @@ interface SyllabusViewProps {
   onMarkRevised: (subtopicId: string) => void;
   onSaveNotes: (subtopicId: string, notes: string) => void;
   onOpenExtraGenerator?: (subjectId: SubjectId) => void;
+  onCopilotContextChange?: (ctx: CopilotPageContext | null) => void;
 }
 
 type SyllabusFilter = 'all' | 'high_roi_weak' | 'needs_revision' | 'incomplete';
@@ -67,10 +69,12 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
   onMarkRevised,
   onSaveNotes,
   onOpenExtraGenerator,
+  onCopilotContextChange,
 }) => {
   const [filter, setFilter] = useState<SyllabusFilter>('all');
   const [search, setSearch] = useState('');
   const [expandedSubjects, setExpandedSubjects] = useState<Record<string, boolean>>({});
+  const [lastOpenedSubjectId, setLastOpenedSubjectId] = useState<SubjectId | null>(null);
   const [activeNoteSubtopic, setActiveNoteSubtopic] = useState<Subtopic | null>(null);
   const [draftNote, setDraftNote] = useState('');
   const [noteSavedToast, setNoteSavedToast] = useState(false);
@@ -79,6 +83,7 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
   useEffect(() => {
     if (!focusedSubjectId) return;
     setExpandedSubjects((prev) => ({ ...prev, [focusedSubjectId]: true }));
+    setLastOpenedSubjectId(focusedSubjectId);
     const el = document.getElementById(`subject-section-${focusedSubjectId}`);
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -86,8 +91,54 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
     onClearFocusedSubject();
   }, [focusedSubjectId, onClearFocusedSubject]);
 
+  // Emit live screen context for the floating GATE AI Tutor
+  useEffect(() => {
+    if (!onCopilotContextChange) return;
+    if (activeNoteSubtopic) {
+      const subj = SUBJECT_MAP[activeNoteSubtopic.subjectId];
+      const prog = progress[activeNoteSubtopic.id];
+      onCopilotContextChange({
+        key: `syllabus:sub:${activeNoteSubtopic.id}`,
+        view: 'syllabus',
+        label: `${subj?.shortName ?? activeNoteSubtopic.subjectId} · ${activeNoteSubtopic.title}`,
+        subjectId: activeNoteSubtopic.subjectId,
+        subjectName: subj?.name ?? activeNoteSubtopic.subjectId,
+        topic: activeNoteSubtopic.title,
+        summary: `GATE CSE 2027 subtopic "${activeNoteSubtopic.title}" under ${subj?.name ?? ''}. Status: ${prog?.status ?? 'not_started'}. High-ROI: ${activeNoteSubtopic.highRoi ? 'Yes' : 'No'}.${prog?.notes ? ` Student notes: ${prog.notes.slice(0, 260)}` : ''}`,
+      });
+      return;
+    }
+
+    const activeSubjectId =
+      (lastOpenedSubjectId && expandedSubjects[lastOpenedSubjectId] ? lastOpenedSubjectId : null) ??
+      (GATE_2027_SYLLABUS.find((s) => expandedSubjects[s.id])?.id ?? null);
+
+    if (activeSubjectId) {
+      const subj = SUBJECT_MAP[activeSubjectId];
+      const subtopicList = subj.subtopics.map((st) => st.title).slice(0, 8).join(', ');
+      onCopilotContextChange({
+        key: `syllabus:subj:${activeSubjectId}`,
+        view: 'syllabus',
+        label: `Syllabus · ${subj.shortName}`,
+        subjectId: activeSubjectId,
+        subjectName: subj.name,
+        topic: subj.name,
+        summary: `Studying ${subj.name} (${subj.code}, expected ${subj.weightage} marks in GATE CSE 2027). Key subtopics: ${subtopicList}.`,
+      });
+      return;
+    }
+
+    onCopilotContextChange(null);
+  }, [activeNoteSubtopic, lastOpenedSubjectId, expandedSubjects, progress, onCopilotContextChange]);
+
   const toggleSubject = (id: string) => {
-    setExpandedSubjects((prev) => ({ ...prev, [id]: !prev[id] }));
+    setExpandedSubjects((prev) => {
+      const nextOpen = !prev[id];
+      if (nextOpen) {
+        setLastOpenedSubjectId(id as SubjectId);
+      }
+      return { ...prev, [id]: nextOpen };
+    });
   };
 
   const allExpanded = GATE_2027_SYLLABUS.every((s) => Boolean(expandedSubjects[s.id]));

@@ -1340,6 +1340,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
               </button>
             </div>
+
+            <div className="flex items-center justify-between gap-4 rounded-[20px] bg-[#FAF8F4] dark:bg-[#241D19] border border-[#E8E0D5] dark:border-[#2E2520] px-4 py-3.5">
+              <div>
+                <p className="text-xs font-semibold text-[#1C1613] dark:text-[#F5F0E8]">
+                  Show Floating AI Bubble
+                </p>
+                <p className="text-[11px] text-[#61554D] dark:text-[#A99B8E] mt-0.5">
+                  Keep the Ask GATE AI tutor accessible in the bottom-right corner (shortcut Alt+A). Automatically hides during timed CBT mocks, Daily DPP, and Daily GA exams.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                data-testid="toggle-floating-copilot"
+                aria-label="Show Floating AI Bubble"
+                aria-checked={state.settings.showFloatingCopilot ?? true}
+                onClick={() => {
+                  const next = !(state.settings.showFloatingCopilot ?? true);
+                  onUpdateSettings({ showFloatingCopilot: next });
+                  showSaved(`Floating AI Tutor bubble ${next ? 'shown' : 'hidden'}.`);
+                }}
+                className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors ${
+                  (state.settings.showFloatingCopilot ?? true)
+                    ? 'bg-[#6E261A] dark:bg-[#E0A92E]'
+                    : 'bg-[#D8CBB8] dark:bg-[#3A2E28]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-5 w-5 rounded-full bg-white shadow-sm transform transition-transform mt-0.5 ${
+                    (state.settings.showFloatingCopilot ?? true) ? 'translate-x-5' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            </div>
           </div>
         </section>
       )}

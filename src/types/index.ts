@@ -388,6 +388,7 @@ export interface ExamSettings {
   showLivePaceTimer: boolean;
   enableKeyboardShortcuts: boolean;
   enableMobileSwipeNav?: boolean;
+  showFloatingCopilot?: boolean;
   aiReasoningEffort?: AiReasoningEffort;
 }
 

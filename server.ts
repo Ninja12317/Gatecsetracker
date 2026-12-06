@@ -153,6 +153,7 @@ async function startServer() {
   const app = express();
   // Larger body caps strictly scoped to multimodal Sketchpad image, PDF importer, and Deep Audit routes
   app.use('/api/ai/check-image', express.json({ limit: '12mb' }));
+  app.use('/api/ai/gate-copilot', express.json({ limit: '10mb' }));
   app.use('/api/ai/extract-pdf', express.json({ limit: '20mb' }));
   app.use('/api/ai/analyze-weakness', express.json({ limit: '2mb' }));
   app.use(express.json({ limit: '1mb' }));

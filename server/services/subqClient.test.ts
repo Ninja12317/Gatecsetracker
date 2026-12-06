@@ -7,7 +7,9 @@ import {
   enforceStrictJsonSchema,
   extractImageUrlsFromHtml,
   isPrivateOrReservedIp,
+  parseSubqSseDataLine,
   resolveSubqModel,
+  streamSubqSavant,
   testSubqConnection,
   validateInlineImageDataUri,
   validateInlinePdfDataUri,
@@ -270,4 +272,152 @@ test('inline image and PDF data URI validators enforce strict MIME and size rule
     properties: { items: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' } } } } },
   });
   assert.equal(strict.additionalProperties, false);
+});
+
+test('parseSubqSseDataLine ignores delta.reasoning and surfaces only delta.content and [DONE]', () => {
+  const reasoningOnly = parseSubqSseDataLine(
+    'data: {"model":"subq-savant-1.4","choices":[{"delta":{"reasoning":"encrypted_internal_blob","reasoning_content":"hidden"}}]}'
+  );
+  assert.equal(reasoningOnly.kind, 'meta');
+
+  const contentChunk = parseSubqSseDataLine(
+    'data: {"model":"subq-savant-1.4","choices":[{"delta":{"content":"$O(n \\\\log n)$","reasoning":"ignored"}}]}'
+  );
+  assert.equal(contentChunk.kind, 'delta');
+  if (contentChunk.kind === 'delta') {
+    assert.equal(contentChunk.text, '$O(n \\log n)$');
+  }
+
+  assert.deepEqual(parseSubqSseDataLine('data: [DONE]'), { kind: 'done' });
+  assert.deepEqual(parseSubqSseDataLine(': keepalive comment'), { kind: 'ignore' });
+});
+
+function makeSseStreamResponse(chunks: string[]): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const c of chunks) {
+        controller.enqueue(encoder.encode(c));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+  });
+}
+
+test('streamSubqSavant omits temperature/max_tokens, filters reasoning, streams content, and verifies [DONE]', async () => {
+  const captured: {
+    body: Record<string, unknown> | null;
+    doneMeta: { engine: string; modelUsed: string; usage: { cachedTokens: number } } | null;
+  } = { body: null, doneMeta: null };
+
+  const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    captured.body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    return makeSseStreamResponse([
+      'data: {"model":"subq-savant-1.4","choices":[{"delta":{"reasoning":"encrypted_thinking_1"}}]}\n\n',
+      'data: {"model":"subq-savant-1.4","choices":[{"delta":{"content":"Worst-case "}}]}\n\n',
+      'data: {"model":"subq-savant-1.4","choices":[{"delta":{"content":"is $O(n^2)$."}}]}\n\n',
+      'data: {"model":"subq-savant-1.4","usage":{"prompt_tokens":400,"completion_tokens":35,"prompt_tokens_details":{"cached_tokens":200}}}\n\n',
+      'data: [DONE]\n\n',
+    ]);
+  }) as typeof fetch;
+
+  const statuses: string[] = [];
+  const deltas: string[] = [];
+  let errorMsg = '';
+
+  await streamSubqSavant({
+    messages: [{ role: 'user', content: 'QuickSort worst case?' }],
+    reasoningEffort: 'low',
+    env: { SUBQ_API_KEY: 'sk-proj-test', SUBQ_MODEL: 'sk-proj-bad-model' },
+    fetchImpl: mockFetch,
+    onStatus: (s) => statuses.push(s),
+    onDelta: (t) => deltas.push(t),
+    onDone: (meta) => {
+      captured.doneMeta = meta;
+    },
+    onError: (msg) => {
+      errorMsg = msg;
+    },
+  });
+
+  assert.equal(errorMsg, '');
+  assert.deepEqual(statuses, ['thinking']);
+  assert.equal(deltas.join(''), 'Worst-case is $O(n^2)$.');
+  assert.equal(captured.doneMeta?.engine, 'subq');
+  assert.equal(captured.doneMeta?.modelUsed, 'subq-savant-1.4');
+  assert.equal(captured.doneMeta?.usage.cachedTokens, 200);
+  assert.equal(captured.body?.stream, true);
+  assert.equal(captured.body?.model, 'subq-savant-1.4');
+  assert.equal(captured.body?.reasoning_effort, 'low');
+  assert.equal('temperature' in (captured.body || {}), false);
+  assert.equal('max_tokens' in (captured.body || {}), false);
+  assert.equal('max_completion_tokens' in (captured.body || {}), false);
+});
+
+test('streamSubqSavant detects premature stream drop without [DONE] and invokes onError', async () => {
+  const mockFetch = (async () =>
+    makeSseStreamResponse([
+      'data: {"model":"subq-savant-1.4","choices":[{"delta":{"content":"Partial answer..."}}]}\n\n',
+    ])) as typeof fetch;
+
+  let doneCalled = false;
+  let errMessage = '';
+
+  await streamSubqSavant({
+    messages: [{ role: 'user', content: 'Explain TLB' }],
+    env: { SUBQ_API_KEY: 'sk-proj-test' },
+    fetchImpl: mockFetch,
+    onDelta: () => {},
+    onDone: () => {
+      doneCalled = true;
+    },
+    onError: (msg) => {
+      errMessage = msg;
+    },
+  });
+
+  assert.equal(doneCalled, false);
+  assert.match(errMessage, /Retry/i);
+});
+
+test('streamSubqSavant falls back cleanly to Gemini when SubQ returns 429', async () => {
+  const mock429Fetch = (async () =>
+    new Response(JSON.stringify({ error: { message: 'Rate limited' } }), { status: 429 })) as typeof fetch;
+
+  const deltas: string[] = [];
+  let doneEngine = '';
+
+  await streamSubqSavant({
+    messages: [{ role: 'user', content: 'Belady anomaly?' }],
+    env: { SUBQ_API_KEY: 'sk-proj-test', GEMINI_API_KEY: 'gem-key' },
+    fetchImpl: mock429Fetch,
+    geminiFallbackImpl: async () => ({
+      content: 'FIFO suffers from Belady anomaly; LRU and Optimal are stack algorithms.',
+      modelUsed: 'gemini-2.5-flash',
+      usage: {
+        promptTokens: 50,
+        cachedTokens: 0,
+        uncachedPromptTokens: 50,
+        imageInputTokens: 0,
+        completionTokens: 20,
+        reasoningTokens: 0,
+        totalTokens: 70,
+        estimatedCostUsd: 0,
+      },
+    }),
+    onDelta: (t) => deltas.push(t),
+    onDone: (meta) => {
+      doneEngine = meta.engine;
+    },
+    onError: () => {
+      assert.fail('Should not invoke onError when Gemini fallback succeeds');
+    },
+  });
+
+  assert.equal(doneEngine, 'gemini_fallback');
+  assert.match(deltas.join(''), /Belady anomaly/);
 });

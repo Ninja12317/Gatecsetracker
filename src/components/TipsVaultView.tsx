@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Search,
   Bookmark,
@@ -49,6 +49,7 @@ import {
 } from '../utils/vaultMatcher';
 import { downloadVaultCheatSheetPdf } from '../utils/pdfExporter';
 import { recordAiUsageFromResponse } from '../utils/aiUsageTracker';
+import type { CopilotPageContext } from '../utils/gateCopilotUtils';
 import { CodeBlock } from './CodeBlock';
 import { FormulaBlock, MathText } from './MathText';
 
@@ -72,6 +73,7 @@ interface TipsVaultViewProps {
   ) => Promise<{ ok: boolean; addedCards: number; duplicatesSkipped?: number; message: string }>;
   onDrillMatchingPyqs?: (card: VaultCard, matchResult: VaultPyqMatchResult) => void;
   onNotify?: (msg: string) => void;
+  onCopilotContextChange?: (ctx: CopilotPageContext | null) => void;
 }
 
 type KindFilter = VaultKind | 'ALL' | 'HIGH_YIELD' | 'BOOKMARKED' | 'MY_MISTAKES';
@@ -159,6 +161,7 @@ export const TipsVaultView: React.FC<TipsVaultViewProps> = ({
   onSyncVaultFromGithub,
   onDrillMatchingPyqs,
   onNotify,
+  onCopilotContextChange,
 }) => {
   // Filters & Active Recall UI state (ZERO API calls on mount!)
   const [subjectFilter, setSubjectFilter] = useState<SubjectId | 'all'>('all');
@@ -183,6 +186,46 @@ export const TipsVaultView: React.FC<TipsVaultViewProps> = ({
     const idx = ((base + spotlightOffset) % pool.length + pool.length) % pool.length;
     return pool[idx];
   }, [spotlightPool, allVaultCards, spotlightOffset]);
+
+  // Emit live Formula & Trap Vault context to the floating GATE AI Tutor
+  useEffect(() => {
+    if (!onCopilotContextChange) return;
+    if (subjectFilter !== 'all') {
+      const subj = SUBJECT_MAP[subjectFilter];
+      onCopilotContextChange({
+        key: `vault:subject:${subjectFilter}:${kindFilter}`,
+        view: 'tips',
+        label: `Vault · ${subj?.shortName ?? subjectFilter}`,
+        subjectId: subjectFilter,
+        subjectName: subj?.name ?? subjectFilter,
+        topic: `${subj?.shortName ?? subjectFilter} Formulas & Traps`,
+        summary: `Reviewing ${subj?.name ?? subjectFilter} formula & trap cards (filter: ${kindFilter}).${search.trim() ? ` Search query: "${search.trim()}".` : ''}`,
+      });
+      return;
+    }
+    if (spotlightCard) {
+      const subj = SUBJECT_MAP[spotlightCard.subject];
+      onCopilotContextChange({
+        key: `vault:card:${spotlightCard.id}`,
+        view: 'tips',
+        label: `Vault · ${spotlightCard.title.slice(0, 34)}`,
+        subjectId: spotlightCard.subject,
+        subjectName: subj?.name ?? spotlightCard.subject,
+        topic: `${spotlightCard.subtopic || subj?.shortName || ''} — ${spotlightCard.title}`,
+        summary: [
+          `Vault card (${spotlightCard.kind}): ${spotlightCard.title}`,
+          spotlightCard.formulaLatex ? `Formula: ${spotlightCard.formulaLatex}` : '',
+          spotlightCard.commonTrap ? `Common Trap: ${spotlightCard.commonTrap}` : '',
+          spotlightCard.gateTruth ? `GATE Truth: ${spotlightCard.gateTruth}` : '',
+        ]
+          .filter(Boolean)
+          .join(' | ')
+          .slice(0, 700),
+      });
+      return;
+    }
+    onCopilotContextChange(null);
+  }, [subjectFilter, kindFilter, search, spotlightCard, onCopilotContextChange]);
 
   // Modals & local status toast
   const [bulkModalOpen, setBulkModalOpen] = useState(false);

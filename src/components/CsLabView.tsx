@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   FlaskConical,
   Grid3X3,
@@ -40,6 +40,7 @@ import { DryRunTraceTablePanel } from './DryRunTraceTablePanel';
 import { TocStudioPanel } from './TocStudioPanel';
 import { DigitalLogicStudioPanel } from './DigitalLogicStudioPanel';
 import { CsLabAiExplainCard } from './CsLabAiExplainCard';
+import type { CopilotPageContext } from '../utils/gateCopilotUtils';
 
 type CsLabTab = 'toc' | 'toc_studio' | 'digital_logic' | 'coa' | 'ieee' | 'cn' | 'code_lab';
 
@@ -48,6 +49,7 @@ interface CsLabViewProps {
   reasoningEffort?: AiReasoningEffort;
   onSaveTraceTable: (questionId: string, table: DryRunTraceTable) => void;
   onDeleteTraceTable: (questionId: string) => void;
+  onCopilotContextChange?: (ctx: CopilotPageContext | null) => void;
 }
 
 const STANDALONE_TRACE_ID = 'cs_lab_sandbox';
@@ -102,8 +104,79 @@ export const CsLabView: React.FC<CsLabViewProps> = ({
   reasoningEffort = 'low',
   onSaveTraceTable,
   onDeleteTraceTable,
+  onCopilotContextChange,
 }) => {
   const [activeTab, setActiveTab] = useState<CsLabTab>('toc');
+
+  useEffect(() => {
+    if (!onCopilotContextChange) return;
+    const meta: Record<CsLabTab, CopilotPageContext> = {
+      toc: {
+        key: 'cslab:toc',
+        view: 'cslab',
+        label: 'CS Lab · TOC Closure & Decidability',
+        subjectId: 'toc',
+        subjectName: 'Theory of Computation',
+        topic: 'Closure & Decidability Properties Matrix',
+        summary: 'Working in the TOC Closure & Decidability properties lab (Regular, DCFL, CFL, CSL, Recursive, RE).',
+      },
+      toc_studio: {
+        key: 'cslab:toc_studio',
+        view: 'cslab',
+        label: 'CS Lab · Automata & Regex Studio',
+        subjectId: 'toc',
+        subjectName: 'Theory of Computation',
+        topic: 'DFA / NFA / Regex Construction & Minimization',
+        summary: 'Using the interactive TOC Automata & Regex simulator for GATE CSE.',
+      },
+      digital_logic: {
+        key: 'cslab:digital_logic',
+        view: 'cslab',
+        label: 'CS Lab · Digital Logic & K-Map',
+        subjectId: 'dl',
+        subjectName: 'Digital Logic',
+        topic: 'K-Map Minimization & Boolean Algebra',
+        summary: 'Using the Digital Logic K-Map, Prime Implicant, and Boolean expression lab.',
+      },
+      coa: {
+        key: 'cslab:coa',
+        view: 'cslab',
+        label: 'CS Lab · COA Cache & VM',
+        subjectId: 'coa',
+        subjectName: 'Computer Organization & Architecture',
+        topic: 'Cache Bit Split & Virtual Memory Page Tables',
+        summary: 'Working in the COA Cache Mapping (Tag/Index/Offset) and Virtual Memory Page Table calculator.',
+      },
+      ieee: {
+        key: 'cslab:ieee',
+        view: 'cslab',
+        label: 'CS Lab · IEEE-754 & 2s Complement',
+        subjectId: 'dl',
+        subjectName: 'Digital Logic',
+        topic: 'IEEE-754 Floating Point & Signed Representation',
+        summary: 'Using the IEEE-754 single/double precision and 2s complement bit-level converter.',
+      },
+      cn: {
+        key: 'cslab:cn',
+        view: 'cslab',
+        label: 'CS Lab · CN CIDR & IPv4 Fragmentation',
+        subjectId: 'cn',
+        subjectName: 'Computer Networks',
+        topic: 'CIDR Subnetting & IPv4 Fragmentation',
+        summary: 'Working in the Computer Networks CIDR subnetting and IPv4 MTU fragmentation lab.',
+      },
+      code_lab: {
+        key: 'cslab:code_lab',
+        view: 'cslab',
+        label: 'CS Lab · C Code & Dry-Run Trace',
+        subjectId: 'cprog',
+        subjectName: 'C Programming',
+        topic: 'Pointers, Recursion & Execution Tracing',
+        summary: 'Using the C Programming Code Visualizer and Dry-Run Trace Table sandbox.',
+      },
+    };
+    onCopilotContextChange(meta[activeTab]);
+  }, [activeTab, onCopilotContextChange]);
 
   // ===================== 1. TOC MATRIX QUIZZER STATE =====================
   const [tocSection, setTocSection] = useState<'closure' | 'decidability'>('closure');

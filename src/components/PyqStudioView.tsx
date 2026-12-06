@@ -60,6 +60,7 @@ import { PyqCbtSession, type ActiveCbtSession, type UserResponse } from './PyqCb
 import { RichQuestionContent } from './RichQuestionContent';
 import { ExtraQuestionsModal } from './ExtraQuestionsModal';
 import { recordAiUsageFromResponse } from '../utils/aiUsageTracker';
+import type { CopilotPageContext } from '../utils/gateCopilotUtils';
 
 export interface ConceptDrillContext {
   nonce: number;
@@ -198,6 +199,7 @@ interface PyqStudioViewProps {
   resetStudioTabTrigger?: number;
   conceptDrillContext?: ConceptDrillContext | null;
   onClearConceptDrill?: () => void;
+  onCopilotContextChange?: (ctx: CopilotPageContext | null) => void;
 }
 
 type StudioTab = 'practice' | 'history' | 'mistakes' | 'resources';
@@ -266,6 +268,7 @@ export const PyqStudioView: React.FC<PyqStudioViewProps> = ({
   resetStudioTabTrigger = 0,
   conceptDrillContext = null,
   onClearConceptDrill,
+  onCopilotContextChange,
 }) => {
   const [studioTab, setStudioTab] = useState<StudioTab>('practice');
   const [session, setSession] = useState<ActiveCbtSession | null>(null);
@@ -404,6 +407,71 @@ export const PyqStudioView: React.FC<PyqStudioViewProps> = ({
       studioTab,
     });
   }, [session, studioTab, sketchpadOpen, onSessionStateChange]);
+
+  // Emit live PYQ context for Practice & Post-Test Review (never during an active unfinished timed exam)
+  useEffect(() => {
+    if (!onCopilotContextChange) return;
+    const isActiveTimedExam = Boolean(
+      session && studioTab === 'practice' && session.mode === 'cbt_mock' && !session.finished
+    );
+    if (isActiveTimedExam) {
+      onCopilotContextChange(null);
+      return;
+    }
+
+    if (session && studioTab === 'practice') {
+      const activeQ = session.questions[session.currentIndex];
+      if (activeQ) {
+        const subj = SUBJECT_MAP[activeQ.subjectId];
+        const plainPrompt = (activeQ.prompt || '')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 520);
+        const optionsSummary = activeQ.options?.length
+          ? ` Options: ${activeQ.options
+              .map((o) => `${o.id}) ${o.text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 90)}`)
+              .join(' | ')}`
+          : '';
+        const isCheckedOrFinished = session.finished || Boolean(session.checked[activeQ.id]);
+        const answerHint = isCheckedOrFinished
+          ? activeQ.format === 'MCQ' && activeQ.correctOption
+            ? ` Official Key: ${activeQ.correctOption}.`
+            : activeQ.format === 'MSQ' && activeQ.correctOptions?.length
+              ? ` Official Keys: ${activeQ.correctOptions.join(', ')}.`
+              : activeQ.format === 'NAT' && typeof activeQ.natAnswer === 'number'
+                ? ` Official NAT Answer: ${activeQ.natAnswer}.`
+                : ''
+          : '';
+        onCopilotContextChange({
+          key: `pyq:${activeQ.id}:${session.finished ? 'review' : 'practice'}`,
+          view: 'pyq',
+          label: `PYQ · ${subj?.code ?? activeQ.subjectId.toUpperCase()} (${activeQ.sourceTag || activeQ.year})`,
+          subjectId: activeQ.subjectId,
+          subjectName: subj?.name ?? activeQ.subjectId,
+          topic: activeQ.subtopic || subj?.shortName || 'PYQ',
+          summary: `${session.finished ? 'Post-Test Review' : 'Practice'} (${activeQ.format}, ${activeQ.marks}M, ${activeQ.sourceTag || `GATE ${activeQ.year}`}): ${plainPrompt}${optionsSummary}${answerHint}`.slice(
+            0,
+            950
+          ),
+        });
+        return;
+      }
+    }
+
+    if (studioTab === 'mistakes') {
+      onCopilotContextChange({
+        key: 'pyq:mistakes',
+        view: 'pyq',
+        label: 'PYQ Studio · Mistake Bucket',
+        topic: 'Mistake Analysis & Error Patterns',
+        summary: 'Reviewing logged GATE CSE mistakes to identify conceptual gaps, MSQ traps, and silly calculation errors.',
+      });
+      return;
+    }
+
+    onCopilotContextChange(null);
+  }, [session, studioTab, onCopilotContextChange]);
 
   useEffect(() => {
     if (exitSessionTrigger > 0) {

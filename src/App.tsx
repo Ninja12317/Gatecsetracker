@@ -39,6 +39,8 @@ import { InfoModal } from './components/InfoModal';
 import { PdfExportModal } from './components/PdfExportModal';
 import { VectorPrintSheet, type ActivePrintJob } from './components/VectorPrintSheet';
 import { PwaInstallModal, OfflineStatusBanner } from './components/PwaInstallModal';
+import { GateCopilotBubble } from './components/GateCopilotBubble';
+import type { CopilotPageContext } from './utils/gateCopilotUtils';
 import { usePwaInstall } from './hooks/usePwaInstall';
 import { useSwipeTabNavigation } from './hooks/useSwipeTabNavigation';
 import { FocusTimerProvider } from './context/FocusTimerContext';
@@ -94,6 +96,7 @@ export default function App() {
     subjectId: SubjectId | 'weak_mix';
   } | null>(null);
   const [confirmExitTimedTestOpen, setConfirmExitTimedTestOpen] = useState(false);
+  const [copilotScreenContext, setCopilotScreenContext] = useState<CopilotPageContext | null>(null);
 
   const [pyqSessionInfo, setPyqSessionInfo] = useState<{
     active: boolean;
@@ -146,11 +149,12 @@ export default function App() {
     []
   );
 
-  // Auto-exit Zen Fullscreen Mode whenever leaving PYQ Studio
+  // Auto-exit Zen Fullscreen Mode whenever leaving PYQ Studio & reset stale screen context on view change
   useEffect(() => {
     if (activeView !== 'pyq' && zenMode) {
       setZenMode(false);
     }
+    setCopilotScreenContext(null);
   }, [activeView, zenMode]);
 
   // Clear temporary print root after native browser print dialog finishes
@@ -560,6 +564,87 @@ export default function App() {
     anyModalOrOverlayOpen ||
     swipe.isKeyboardOpen;
 
+  // Exam-Mode Protection: auto-hide floating AI tutor during active timed CBT Mocks, Daily DPP, and Daily 10-Min GA
+  const isTimedExamActive =
+    activeView === 'pyq' && pyqSessionInfo.active && pyqSessionInfo.isTimed && !pyqSessionInfo.finished;
+
+  const hideFloatingCopilot =
+    isTimedExamActive ||
+    store.state.settings.showFloatingCopilot === false ||
+    zenMode;
+
+  const effectiveCopilotContext = useMemo<CopilotPageContext | null>(() => {
+    if (copilotScreenContext && copilotScreenContext.view === activeView) {
+      return copilotScreenContext;
+    }
+    if (activeView === 'syllabus' && focusedSubjectId) {
+      const subj = SUBJECT_MAP[focusedSubjectId];
+      if (subj) {
+        return {
+          key: `view:syllabus:${focusedSubjectId}`,
+          view: 'syllabus',
+          label: `Syllabus · ${subj.shortName}`,
+          subjectId: focusedSubjectId,
+          subjectName: subj.name,
+          topic: subj.name,
+          summary: `Viewing GATE CSE 2027 syllabus for ${subj.name} (${subj.code}).`,
+        };
+      }
+    }
+    const fallbackByView: Partial<Record<NavView, CopilotPageContext>> = {
+      dashboard: {
+        key: 'view:dashboard',
+        view: 'dashboard',
+        label: "Overview · GATE '27 Prep",
+        topic: 'GATE CSE 2027 Daily Study & Revision',
+        summary: 'Viewing the GATE CSE 2027 Overview dashboard.',
+      },
+      syllabus: {
+        key: 'view:syllabus',
+        view: 'syllabus',
+        label: 'Syllabus · 12 GATE Subjects',
+        topic: 'IIT Madras GATE CSE 2027 Syllabus',
+        summary: 'Browsing the official 12-subject GATE CSE 2027 syllabus tracker.',
+      },
+      pyq: {
+        key: 'view:pyq',
+        view: 'pyq',
+        label: 'PYQ Studio · Practice Bank',
+        topic: 'GATE CSE Previous Year Questions',
+        summary: 'Inside PYQ Studio browsing past GATE CSE questions and drills.',
+      },
+      tips: {
+        key: 'view:tips',
+        view: 'tips',
+        label: 'Vault · Formulas & Traps',
+        topic: 'High-Yield Formulas, Traps & Edge Cases',
+        summary: 'Inside the Traps, Tricks & Formula Vault.',
+      },
+      mocks: {
+        key: 'view:mocks',
+        view: 'mocks',
+        label: 'Mocks · Score Analytics',
+        topic: 'GATE CSE Mock Analysis & Negative Marking',
+        summary: 'Analyzing GATE mock test scores, accuracy, and subject-wise weaknesses.',
+      },
+      revision: {
+        key: 'view:revision',
+        view: 'revision',
+        label: 'Rapid Revision · SRS Deck',
+        topic: 'Spaced Repetition Active Recall',
+        summary: 'Reviewing spaced repetition flashcards for GATE CSE 2027.',
+      },
+      focus: {
+        key: 'view:focus',
+        view: 'focus',
+        label: 'Focus Studio · Deep Work',
+        topic: 'GATE CSE Focused Study Session',
+        summary: 'Inside Focus Studio during a GATE CSE study session.',
+      },
+    };
+    return fallbackByView[activeView] ?? null;
+  }, [copilotScreenContext, activeView, focusedSubjectId]);
+
   return (
     <FocusTimerProvider
       settings={store.state.settings}
@@ -669,6 +754,7 @@ export default function App() {
               onMarkRevised={store.markSubtopicRevised}
               onSaveNotes={store.saveSubtopicNotes}
               onOpenExtraGenerator={handleOpenExtraGeneratorForSubject}
+              onCopilotContextChange={setCopilotScreenContext}
             />
           )}
 
@@ -730,6 +816,7 @@ export default function App() {
               resetStudioTabTrigger={resetPyqStudioTabTrigger}
               conceptDrillContext={conceptDrillContext}
               onClearConceptDrill={() => setConceptDrillContext(null)}
+              onCopilotContextChange={setCopilotScreenContext}
             />
           )}
 
@@ -739,6 +826,7 @@ export default function App() {
               reasoningEffort={store.state.settings.aiReasoningEffort ?? 'low'}
               onSaveTraceTable={store.saveTraceTable}
               onDeleteTraceTable={store.deleteTraceTable}
+              onCopilotContextChange={setCopilotScreenContext}
             />
           )}
 
@@ -768,6 +856,7 @@ export default function App() {
               onSyncVaultFromGithub={store.syncVaultFromGithub}
               onDrillMatchingPyqs={handleDrillMatchingPyqs}
               onNotify={handlePdfDownloadSuccess}
+              onCopilotContextChange={setCopilotScreenContext}
             />
           )}
 
@@ -1011,6 +1100,15 @@ export default function App() {
         <FloatingFocusMiniPill
           visible={activeView !== 'focus'}
           onOpenFocus={() => navigateTo('focus')}
+        />
+
+        {/* Floating GATE '27 AI Tutor Bubble (Auto-hidden during timed CBT/DPP/GA exams or when turned off in Settings) */}
+        <GateCopilotBubble
+          hidden={hideFloatingCopilot}
+          focusPillViewEligible={activeView !== 'focus'}
+          pageContext={effectiveCopilotContext}
+          onSaveToVault={store.addCustomVaultCard}
+          onNotify={handlePdfDownloadSuccess}
         />
       </div>
 

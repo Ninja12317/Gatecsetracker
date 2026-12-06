@@ -11,12 +11,36 @@ import {
   extractImageUrlsFromHtml,
   fetchPublicImageAsDataUri,
   sanitizeReasoningEffort,
+  streamSubqSavant,
   testSubqConnection,
   validateInlineImageDataUri,
   validateInlinePdfDataUri,
   type SubqChatMessage,
   type SubqContentPart,
 } from '../services/subqClient.ts';
+
+// Static prefix kept byte-identical across calls to maximize prompt caching
+const GATE_COPILOT_SYSTEM_PROMPT = `You are an elite IIT Madras GATE CSE 2027 mentor and subject-matter expert across all 12 official GATE CSE 2027 sections:
+1. General Aptitude (GA)
+2. Engineering Mathematics (EM: Discrete Math, Linear Algebra, Calculus, Probability)
+3. Digital Logic (DL)
+4. Computer Organization & Architecture (COA)
+5. C Programming (C)
+6. Data Structures (DS)
+7. Algorithms (ALGO)
+8. Theory of Computation (TOC)
+9. Compiler Design (CD)
+10. Operating Systems (OS)
+11. Databases (DBMS)
+12. Computer Networks (CN)
+
+Output Rules (Strict):
+- Lead immediately with a crisp 1-line **Answer / Verdict** (never greet or add filler).
+- Format all equations, recurrences, asymptotic bounds, and matrices in valid KaTeX ($...$ inline, $$...$$ display, \\begin{bmatrix}...\\end{bmatrix}).
+- Keep explanations sharp and exam-focused: 3 to 5 tight bullet points by default unless the student explicitly requests Deep Proof mode.
+- When solving numericals or code snippets, check exact edge cases (0-vs-1 indexing, byte-vs-word addressing, signed overflow, short-circuit evaluation, IEEE-754 rounding, TCP/IP header lengths).
+- When relevant, end with a bold 1-line **GATE Trap:** or **Exam Shortcut:** callout.
+- Never mention internal models, providers, APIs, tokens, or billing.`;
 
 function stripHtml(html: string): string {
   return html
@@ -1250,6 +1274,136 @@ ${computedOutput ? `Computed Output:\n${computedOutput}` : ''}`,
       usage: result.usage,
       explanation: result.parsed,
     });
+  });
+
+  /**
+   * POST /api/ai/gate-copilot
+   * Live SSE streaming GATE CSE 2027 tutor with screen context, Short/Deep effort toggle,
+   * and inline base64 screenshot solving.
+   */
+  router.post('/gate-copilot', async (req, res) => {
+    const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 4000) : '';
+    const rawImage = typeof req.body?.imageDataUri === 'string' ? req.body.imageDataUri.trim() : '';
+    const mode = req.body?.mode === 'deep' ? 'deep' : 'short';
+    const reasoningEffort = mode === 'deep' ? 'high' : 'low';
+
+    if (!rawMessage && !rawImage) {
+      res.status(400).json({ ok: false, errorMessage: 'Ask a GATE question or attach a screenshot first.' });
+      return;
+    }
+
+    let validatedImageUri = '';
+    if (rawImage) {
+      const imgCheck = validateInlineImageDataUri(rawImage);
+      if (!imgCheck.ok) {
+        res.status(400).json({ ok: false, errorMessage: imgCheck.error || 'Invalid inline image attachment.' });
+        return;
+      }
+      validatedImageUri = rawImage;
+    }
+
+    const rawContext = req.body?.context && typeof req.body.context === 'object' ? req.body.context : null;
+    const contextLabel =
+      typeof rawContext?.label === 'string' ? rawContext.label.trim().slice(0, 140) : '';
+    const contextDetails =
+      typeof rawContext?.details === 'string' ? rawContext.details.trim().slice(0, 2600) : '';
+
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history.slice(-10) : [];
+    const messages: SubqChatMessage[] = [
+      { role: 'system', content: GATE_COPILOT_SYSTEM_PROMPT },
+    ];
+
+    for (const turn of rawHistory) {
+      const role = turn?.role === 'assistant' ? 'assistant' : 'user';
+      const text = typeof turn?.text === 'string' ? turn.text.trim().slice(0, 2000) : '';
+      if (text) {
+        messages.push({ role, content: text });
+      }
+    }
+
+    const modeDirective =
+      mode === 'deep'
+        ? '[Mode: Deep Proof — provide a rigorous step-by-step derivation, verify boundary cases, and eliminate distractors clearly while keeping KaTeX clean.]'
+        : '[Mode: Short — keep the answer ultra-crisp: 1-line verdict, 3–5 tight bullets with KaTeX, and a 1-line GATE Trap or Exam Shortcut.]';
+
+    const contextBlock =
+      contextLabel || contextDetails
+        ? `\n[Current Study Screen Context: ${contextLabel || 'GATE CSE 2027 Workspace'}${
+            contextDetails ? `\n${contextDetails}` : ''
+          }]`
+        : '';
+
+    const finalUserText = `${modeDirective}${contextBlock}\n\nStudent Question:\n${
+      rawMessage || 'Solve this attached GATE CSE question clearly and highlight any exam trap.'
+    }`;
+
+    const userContent: string | SubqContentPart[] = validatedImageUri
+      ? [
+          { type: 'text', text: finalUserText },
+          { type: 'image_url', image_url: { url: validatedImageUri } },
+        ]
+      : finalUserText;
+
+    messages.push({ role: 'user', content: userContent });
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    let streamClosed = false;
+
+    const writeSse = (payload: Record<string, unknown> | '[DONE]') => {
+      if (streamClosed || res.writableEnded) return;
+      if (payload === '[DONE]') {
+        res.write('data: [DONE]\n\n');
+      } else {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        streamClosed = true;
+        abortController.abort();
+      }
+    });
+
+    await streamSubqSavant({
+      messages,
+      reasoningEffort,
+      signal: abortController.signal,
+      onStatus: (status) => {
+        writeSse({ type: 'status', status });
+      },
+      onDelta: (text) => {
+        writeSse({ type: 'delta', text });
+      },
+      onDone: (meta) => {
+        writeSse({
+          type: 'done',
+          engine: meta.engine,
+          modelUsed: meta.modelUsed,
+          latencyMs: meta.latencyMs,
+          usage: meta.usage,
+          fallbackUsed: meta.fallbackUsed,
+        });
+        writeSse('[DONE]');
+        if (!res.writableEnded) res.end();
+      },
+      onError: (message, statusCode) => {
+        writeSse({ type: 'error', message, statusCode: statusCode || 503 });
+        writeSse('[DONE]');
+        if (!res.writableEnded) res.end();
+      },
+    });
+
+    if (!res.writableEnded) {
+      res.end();
+    }
   });
 
   return router;

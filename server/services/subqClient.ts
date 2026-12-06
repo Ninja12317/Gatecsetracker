@@ -893,3 +893,317 @@ export async function testSubqConnection(options?: {
     clearTimeout(timer);
   }
 }
+
+export interface SubqRawUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  prompt_tokens_details?: {
+    cached_tokens?: number;
+    image_tokens?: number;
+  };
+  completion_tokens_details?: {
+    reasoning_tokens?: number;
+  };
+}
+
+export type ParsedSubqSseEvent =
+  | { kind: 'done' }
+  | { kind: 'delta'; text: string; model?: string; usage?: SubqRawUsage }
+  | { kind: 'meta'; model?: string; usage?: SubqRawUsage }
+  | { kind: 'ignore' };
+
+/**
+ * Pure SSE line parser for SubQ Savant chat completions stream.
+ * Strictly ignores `delta.reasoning` / `delta.reasoning_content` and ONLY surfaces `delta.content`.
+ */
+export function parseSubqSseDataLine(rawLine: string): ParsedSubqSseEvent {
+  const line = rawLine.trim();
+  if (!line || line.startsWith(':')) return { kind: 'ignore' };
+  if (!line.startsWith('data:')) return { kind: 'ignore' };
+
+  const dataStr = line.slice(5).trim();
+  if (!dataStr) return { kind: 'ignore' };
+  if (dataStr === '[DONE]') return { kind: 'done' };
+
+  try {
+    const parsed = JSON.parse(dataStr) as {
+      model?: string;
+      usage?: SubqRawUsage;
+      choices?: Array<{
+        delta?: {
+          content?: string | null;
+          reasoning?: unknown;
+          reasoning_content?: unknown;
+        };
+      }>;
+    };
+
+    const deltaContent = parsed?.choices?.[0]?.delta?.content;
+    if (typeof deltaContent === 'string' && deltaContent.length > 0) {
+      return {
+        kind: 'delta',
+        text: deltaContent,
+        model: parsed.model,
+        usage: parsed.usage,
+      };
+    }
+
+    if (parsed?.usage || parsed?.model) {
+      return {
+        kind: 'meta',
+        model: parsed.model,
+        usage: parsed.usage,
+      };
+    }
+  } catch {
+    // Ignore malformed or partial keepalive JSON lines
+  }
+
+  return { kind: 'ignore' };
+}
+
+export interface SubqStreamOptions {
+  messages: SubqChatMessage[];
+  reasoningEffort?: SubqReasoningEffort;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onStatus?: (status: 'thinking') => void;
+  onDelta: (text: string) => void;
+  onDone: (meta: {
+    engine: 'subq' | 'gemini_fallback';
+    modelUsed: string;
+    latencyMs: number;
+    usage: SubqUsageMetrics;
+    fallbackUsed: boolean;
+  }) => void;
+  onError: (message: string, statusCode?: number) => void;
+  fetchImpl?: typeof fetch;
+  env?: Record<string, string | undefined>;
+  geminiFallbackImpl?: (opts: {
+    messages: SubqChatMessage[];
+    apiKey: string;
+  }) => Promise<{ content: string; modelUsed: string; usage: SubqUsageMetrics }>;
+}
+
+function estimatePromptTokens(messages: SubqChatMessage[]): number {
+  let chars = 0;
+  for (const m of messages) {
+    if (typeof m.content === 'string') {
+      chars += m.content.length;
+    } else if (Array.isArray(m.content)) {
+      for (const p of m.content) {
+        if (p.type === 'text') chars += p.text.length;
+      }
+    }
+  }
+  return Math.max(1, Math.ceil(chars / 4));
+}
+
+export async function streamSubqSavant(options: SubqStreamOptions): Promise<void> {
+  const startedAt = Date.now();
+  const env = options.env || process.env;
+  const fetchImpl = options.fetchImpl || fetch;
+  const subqKey = (env.SUBQ_API_KEY || '').trim();
+  const geminiKey = (env.GEMINI_API_KEY || '').trim();
+  const model = resolveSubqModel(env);
+  const imageCount = countImageParts(options.messages);
+
+  options.onStatus?.('thinking');
+
+  let fallbackReason: string | undefined;
+  let subqStatusCode = 0;
+  let emittedVisibleChars = 0;
+
+  if (subqKey) {
+    const payload = {
+      ...buildSubqPayload({
+        model,
+        messages: options.messages,
+        reasoningEffort: options.reasoningEffort,
+      }),
+      stream: true,
+    };
+
+    const controller = new AbortController();
+    const timeoutMs = options.timeoutMs ?? (options.reasoningEffort === 'high' ? 150_000 : 90_000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      const resp = await fetchImpl(SUBQ_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          Authorization: `Bearer ${subqKey}`,
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      subqStatusCode = resp.status;
+
+      if (resp.ok && resp.body) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        let sawDone = false;
+        let finalModel = model;
+        let rawUsage: SubqRawUsage | undefined;
+
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+
+            for (const line of lines) {
+              const ev = parseSubqSseDataLine(line);
+              if (ev.kind === 'done') {
+                sawDone = true;
+                break;
+              } else if (ev.kind === 'delta') {
+                if (ev.model) finalModel = sanitizeSubqModel(ev.model);
+                if (ev.usage) rawUsage = ev.usage;
+                emittedVisibleChars += ev.text.length;
+                options.onDelta(ev.text);
+              } else if (ev.kind === 'meta') {
+                if (ev.model) finalModel = sanitizeSubqModel(ev.model);
+                if (ev.usage) rawUsage = ev.usage;
+              }
+            }
+            if (sawDone) break;
+          }
+
+          // Flush any trailing line left in buffer when stream ends
+          if (!sawDone && buffer.trim()) {
+            const ev = parseSubqSseDataLine(buffer);
+            if (ev.kind === 'done') {
+              sawDone = true;
+            } else if (ev.kind === 'delta') {
+              if (ev.model) finalModel = sanitizeSubqModel(ev.model);
+              if (ev.usage) rawUsage = ev.usage;
+              emittedVisibleChars += ev.text.length;
+              options.onDelta(ev.text);
+            } else if (ev.kind === 'meta') {
+              if (ev.model) finalModel = sanitizeSubqModel(ev.model);
+              if (ev.usage) rawUsage = ev.usage;
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+
+        if (options.signal?.aborted) {
+          return;
+        }
+
+        if (!sawDone) {
+          options.onError(
+            'The response stream ended before finishing. Tap Retry to get the complete answer.',
+            502
+          );
+          return;
+        }
+
+        if (emittedVisibleChars === 0) {
+          options.onError('No answer text was received. Tap Retry to try again.', 502);
+          return;
+        }
+
+        const usage = rawUsage
+          ? calculateSubqSpendUsd(rawUsage, imageCount)
+          : calculateSubqSpendUsd(
+              {
+                prompt_tokens: estimatePromptTokens(options.messages) + imageCount * 1024,
+                completion_tokens: Math.max(1, Math.ceil(emittedVisibleChars / 4)),
+              },
+              imageCount
+            );
+
+        options.onDone({
+          engine: 'subq',
+          modelUsed: finalModel,
+          latencyMs: Date.now() - startedAt,
+          usage,
+          fallbackUsed: false,
+        });
+        return;
+      }
+
+      // Non-2xx from SubQ
+      let upstreamMsg = `HTTP ${resp.status}`;
+      try {
+        const errBody = (await resp.json()) as { error?: { message?: string }; message?: string };
+        if (errBody?.error?.message) upstreamMsg = errBody.error.message;
+        else if (errBody?.message) upstreamMsg = errBody.message;
+      } catch {
+        // ignore JSON parse errors
+      }
+
+      if (!shouldFallbackStatus(resp.status)) {
+        options.onError(upstreamMsg, resp.status);
+        return;
+      }
+      fallbackReason = `Primary engine returned ${resp.status}: ${upstreamMsg}`;
+    } catch (err) {
+      if (options.signal?.aborted) {
+        return;
+      }
+      if (emittedVisibleChars > 0) {
+        options.onError(
+          'Connection dropped mid-answer. Tap Retry to generate the complete explanation.',
+          502
+        );
+        return;
+      }
+      fallbackReason =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Request timed out'
+          : err instanceof Error
+          ? err.message
+          : 'Network error';
+      subqStatusCode = 504;
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  } else {
+    fallbackReason = 'Primary tutor engine is not configured on the server.';
+    subqStatusCode = 503;
+  }
+
+  // Automatic Gemini fallback ONLY when SUBQ_API_KEY is missing or SubQ returned 402/429/5xx/network error before streaming
+  if (geminiKey && emittedVisibleChars === 0 && !options.signal?.aborted) {
+    try {
+      const fb = options.geminiFallbackImpl || runGeminiFallback;
+      const result = await fb({
+        messages: options.messages,
+        apiKey: geminiKey,
+      });
+      if (options.signal?.aborted) return;
+      if (result.content) {
+        options.onDelta(result.content);
+        options.onDone({
+          engine: 'gemini_fallback',
+          modelUsed: result.modelUsed,
+          latencyMs: Date.now() - startedAt,
+          usage: result.usage,
+          fallbackUsed: true,
+        });
+        return;
+      }
+    } catch {
+      // fall through to clean error below
+    }
+  }
+
+  options.onError(
+    fallbackReason || 'Unable to reach the GATE tutor right now. Please tap Retry.',
+    subqStatusCode || 503
+  );
+}

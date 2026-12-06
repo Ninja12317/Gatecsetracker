@@ -23,6 +23,7 @@ export const DEFAULT_EXAM_SETTINGS: ExamSettings = {
   showLivePaceTimer: true,
   enableKeyboardShortcuts: true,
   enableMobileSwipeNav: true,
+  showFloatingCopilot: true,
 };
 
 export function createInitialProgress(): Record<string, SubtopicProgress> {
