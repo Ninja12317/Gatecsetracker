@@ -1,11 +1,11 @@
 # GATE '27 // WAR ROOM — Firestore Security Specification (Phase 0 TDD)
 
 ## 1. Data Invariants
-1. **Strict Owner Scoping (Zero Cross-User Leaks)**: Every document across all 11 paths under `/users/{userId}` (including `verified_answers/{questionId}`) belongs strictly to the authenticated, email-verified user where `request.auth.uid == userId` and `data.ownerId == request.auth.uid`.
+1. **Strict Owner Scoping (Zero Cross-User Leaks)**: Every document across all private paths under `/users/{userId}` (including `verified_answers/{questionId}`, `generated_questions/{questionId}`, and `ai_usage/{docId}`) belongs strictly to the authenticated, email-verified user where `request.auth.uid == userId` and `data.ownerId == request.auth.uid`.
 2. **Master Gate Relational Sync**: Every subcollection write under `/users/{userId}/...` requires the parent `/users/{userId}` document to exist (via `exists()`), ensuring orphaned subcollection writes are impossible.
 3. **Zero Shadow Fields & Strict Schemas**: Every `create` verifies `keys().hasAll(...) && keys().hasOnly(...)` and every `update` starts with `isValid[Entity](incoming())` plus explicit `affectedKeys().hasOnly(...)` action allowlists.
 4. **Temporal & Immutability Integrity**: Server-only timestamps (`request.time`) are enforced on `createdAt` (immutable after create) and `updatedAt`. `ownerId` and ID fields are immutable on update.
-5. **Bounded Payloads & Path Hardening**: Every single-document ID path variable passes `isValidId()` (`^[a-zA-Z0-9_\-]+$`, max 128 chars). Every string and array enforces explicit `.size()` ceilings to prevent Denial-of-Wallet attacks.
+5. **Bounded Payloads & Path Hardening**: Every single-document ID path variable passes `isValidId()` (`^[a-zA-Z0-9_\-]+$`, max 128 chars). Every string, numeric counter (`ai_usage`), and array enforces explicit `.size()` or range ceilings to prevent Denial-of-Wallet attacks.
 6. **Secure List Queries**: Every `allow list` verifies `isSignedIn() && isVerified() && isOwner(userId) && resource.data.ownerId == request.auth.uid` without `get()`/`exists()` calls.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads (Must All Return PERMISSION_DENIED)

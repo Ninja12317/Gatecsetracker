@@ -53,6 +53,7 @@ import {
 import { SketchpadStudioPanel } from './SketchpadStudioPanel';
 import { CodeBlock } from './CodeBlock';
 import { RichQuestionContent } from './RichQuestionContent';
+import { PyqDoubtChatPanel } from './PyqDoubtChatPanel';
 import type { SessionMode } from './PyqTestBuilder';
 
 export interface UserResponse {
@@ -134,6 +135,27 @@ interface PyqCbtSessionProps {
     quotaExceeded?: boolean;
     message: string;
   }>;
+  onSolveBatchPending?: (
+    pendingQuestions: Question[],
+    options?: { autoSave?: boolean }
+  ) => Promise<{
+    ok: boolean;
+    solutions: Array<{
+      questionId: string;
+      questionType: 'MCQ' | 'MSQ' | 'NAT';
+      correctAnswer: string;
+      correctOption: string;
+      correctOptions: string[];
+      natAnswer: number;
+      natTolerance: number;
+      confidence: 'high' | 'medium' | 'low';
+      stepsMarkdown: string;
+      optionElimination: string;
+      shortcutTip: string;
+    }>;
+    modelUsed?: string;
+    message: string;
+  }>;
   onToggleCalculator: () => void;
   zenMode: boolean;
   onToggleZenMode: () => void;
@@ -195,6 +217,7 @@ export const PyqCbtSession: React.FC<PyqCbtSessionProps> = ({
   onRecordTestHistory,
   onSaveVerifiedAnswer,
   onVerifySinglePyq,
+  onSolveBatchPending,
   onToggleCalculator,
   zenMode,
   onToggleZenMode,
@@ -208,6 +231,8 @@ export const PyqCbtSession: React.FC<PyqCbtSessionProps> = ({
   const [editingKeyIds, setEditingKeyIds] = useState<Record<string, boolean>>({});
   const [mobilePaletteOpen, setMobilePaletteOpen] = useState(false);
   const [submitConfirmOpen, setSubmitConfirmOpen] = useState(false);
+  const [batchSolving, setBatchSolving] = useState(false);
+  const [batchFeedback, setBatchFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
   // Merge latest verifiedAnswers onto session questions dynamically without resetting session state
   const liveQuestions = useMemo(() => {
@@ -566,6 +591,52 @@ export const PyqCbtSession: React.FC<PyqCbtSessionProps> = ({
     [verifyingIds, onVerifySinglePyq, session.responses, onRecordAttempt, setSession]
   );
 
+  const handleBatchSolvePending = useCallback(async () => {
+    if (batchSolving || !onSolveBatchPending) return;
+    const pendingList = liveQuestions.filter((q) => !questionHasKey(q));
+    if (pendingList.length === 0) return;
+
+    setBatchSolving(true);
+    setBatchFeedback(null);
+    const res = await onSolveBatchPending(pendingList, { autoSave: true });
+    setBatchSolving(false);
+    setBatchFeedback({ ok: res.ok, msg: res.message });
+
+    if (res.ok && res.solutions.length > 0) {
+      const nextChecked: ActiveCbtSession['checked'] = { ...session.checked };
+      for (const sol of res.solutions) {
+        const origQ = pendingList.find((x) => x.id === sol.questionId);
+        if (!origQ) continue;
+        const fakeVerified: VerifiedAnswerRecord = {
+          questionId: sol.questionId,
+          format: sol.questionType,
+          correctOption: sol.correctOption || undefined,
+          correctOptions: sol.correctOptions.length > 0 ? sol.correctOptions : undefined,
+          natAnswer: sol.questionType === 'NAT' ? sol.natAnswer : undefined,
+          natTolerance: sol.questionType === 'NAT' ? sol.natTolerance : undefined,
+          explanation: sol.stepsMarkdown,
+          wrongOptionAnalysis: sol.optionElimination,
+          source: 'ai',
+          updatedAt: new Date().toISOString(),
+        };
+        const updatedQ = applyVerifiedAnswer(origQ, fakeVerified);
+        const resp = session.responses[origQ.id] ?? {};
+        const evalRes = evaluateQuestionResponse(updatedQ, resp);
+        nextChecked[origQ.id] = evalRes;
+        if (evalRes.attempted) {
+          onRecordAttempt(
+            origQ.id,
+            evalRes.isCorrect,
+            evalRes.marksAwarded,
+            evalRes.maxMarks,
+            formatSelectedAnswer(resp)
+          );
+        }
+      }
+      setSession((prev) => (prev ? { ...prev, checked: nextChecked } : prev));
+    }
+  }, [batchSolving, onSolveBatchPending, liveQuestions, session.checked, session.responses, onRecordAttempt, setSession]);
+
   const handleFinishSession = useCallback(() => {
     const selfCheckOverrides: Record<string, 'correct' | 'wrong'> = {};
     for (const q of liveQuestions) {
@@ -816,6 +887,21 @@ export const PyqCbtSession: React.FC<PyqCbtSessionProps> = ({
                   <Pencil className="h-3 w-3" />
                   {isEditingKey ? 'Cancel' : 'Edit Key'}
                 </button>
+                <button
+                  type="button"
+                  disabled={isVerifying}
+                  onClick={() => void handleAiVerifyQuestion(q)}
+                  data-testid={`resolve-ai-btn-${q.id}`}
+                  className="inline-flex items-center gap-1 h-8 px-3 rounded-full border border-[#E8E0D5] dark:border-[#352A24] bg-[#FFFFFF] dark:bg-[#1C1714] text-[11px] font-semibold text-[#6E261A] dark:text-[#E0A92E] hover:border-[#C89216] disabled:opacity-50 press-tactile"
+                  title="Generate a fresh deep KaTeX walkthrough with SubQ Savant"
+                >
+                  {isVerifying ? (
+                    <RefreshCw className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3 w-3" />
+                  )}
+                  {isVerifying ? 'Solving…' : 'Re-solve with AI'}
+                </button>
               </>
             ) : (
               <button
@@ -898,7 +984,7 @@ export const PyqCbtSession: React.FC<PyqCbtSessionProps> = ({
                   </button>
                 </div>
 
-                {/* 2. On-Demand AI Verifier */}
+                {/* 2. On-Demand SubQ Savant AI Solver */}
                 <button
                   type="button"
                   disabled={isVerifying}
@@ -911,7 +997,7 @@ export const PyqCbtSession: React.FC<PyqCbtSessionProps> = ({
                   ) : (
                     <Sparkles className="h-3.5 w-3.5 text-[#E0A92E] dark:text-[#1C1613]" />
                   )}
-                  {isVerifying ? 'Verifying...' : 'Verify with AI'}
+                  {isVerifying ? 'Solving & Saving…' : 'Solve & Explain (AI)'}
                 </button>
               </div>
             )}
@@ -1036,6 +1122,13 @@ export const PyqCbtSession: React.FC<PyqCbtSessionProps> = ({
             />
           </div>
         )}
+
+        {/* Compact Multi-Turn Follow-Up Doubt Tutor */}
+        <PyqDoubtChatPanel
+          question={q}
+          officialAnswerLabel={officialKeyLabel}
+          reasoningEffort={state.settings.aiReasoningEffort ?? 'low'}
+        />
       </div>
     );
   };
@@ -1227,6 +1320,42 @@ export const PyqCbtSession: React.FC<PyqCbtSessionProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Batch Solve All Pending Answer Key Questions (1 single SubQ Savant High-Reasoning Call) */}
+          {pendingVerifyCount > 0 && onSolveBatchPending && (
+            <div className="rounded-[22px] border border-[#EED89A] dark:border-[#5C441B] bg-[#FDF6E3] dark:bg-[#2C2215] px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-xs font-bold text-[#8B6209] dark:text-[#E0A92E] flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {pendingVerifyCount} Question{pendingVerifyCount > 1 ? 's' : ''} Missing Official Answer Key
+                </div>
+                <p className="text-[11px] text-[#61554D] dark:text-[#D8CBB8]">
+                  Solve &amp; auto-grade all pending questions in one batched SubQ Savant call and save verified keys permanently.
+                </p>
+                {batchFeedback && (
+                  <p className={`text-[11px] font-semibold mt-1 ${batchFeedback.ok ? 'text-[#2E5E3E] dark:text-[#7BB88F]' : 'text-[#B83227] dark:text-[#F08A80]'}`}>
+                    {batchFeedback.msg}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={batchSolving}
+                onClick={() => void handleBatchSolvePending()}
+                data-testid="solve-all-pending-batch-btn"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#6E261A] hover:bg-[#571C13] dark:bg-[#E0A92E] dark:text-[#1C1613] text-white text-xs font-semibold disabled:opacity-50 press-tactile shrink-0"
+              >
+                {batchSolving ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                {batchSolving
+                  ? `Solving ${pendingVerifyCount} Pending…`
+                  : `Solve All ${pendingVerifyCount} Pending Questions`}
+              </button>
+            </div>
+          )}
 
           {/* Per-Question Pace Summary Strip */}
           <div className="rounded-[20px] border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FAF8F4] dark:bg-[#241D19] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">

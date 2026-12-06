@@ -16,7 +16,7 @@ import {
   GitBranch,
   CircuitBoard,
 } from 'lucide-react';
-import type { DryRunTraceTable } from '../types';
+import type { AiReasoningEffort, DryRunTraceTable } from '../types';
 import {
   TOC_CLOSURE_ROWS,
   TOC_DECIDABILITY_ROWS,
@@ -39,11 +39,13 @@ import { CodeVisualizerPanel } from './CodeVisualizerPanel';
 import { DryRunTraceTablePanel } from './DryRunTraceTablePanel';
 import { TocStudioPanel } from './TocStudioPanel';
 import { DigitalLogicStudioPanel } from './DigitalLogicStudioPanel';
+import { CsLabAiExplainCard } from './CsLabAiExplainCard';
 
 type CsLabTab = 'toc' | 'toc_studio' | 'digital_logic' | 'coa' | 'ieee' | 'cn' | 'code_lab';
 
 interface CsLabViewProps {
   standaloneTraceTable?: DryRunTraceTable;
+  reasoningEffort?: AiReasoningEffort;
   onSaveTraceTable: (questionId: string, table: DryRunTraceTable) => void;
   onDeleteTraceTable: (questionId: string) => void;
 }
@@ -97,6 +99,7 @@ const PAGE_SIZE_OPTIONS: Array<{ label: string; bytes: number }> = [
 
 export const CsLabView: React.FC<CsLabViewProps> = ({
   standaloneTraceTable,
+  reasoningEffort = 'low',
   onSaveTraceTable,
   onDeleteTraceTable,
 }) => {
@@ -785,6 +788,21 @@ export const CsLabView: React.FC<CsLabViewProps> = ({
               </div>
             )}
           </section>
+
+          <div className="lg:col-span-2">
+            <CsLabAiExplainCard
+              tool="coa"
+              title="Explain Cache Bit-Split & Multi-Level Page Table"
+              buttonLabel="Explain Output / Complexity"
+              reasoningEffort={reasoningEffort}
+              getPayload={() => ({
+                cacheConfig: { physMemBytes, cacheBytes, blockBytes, assocMode, kWay, writePolicy },
+                cacheResult,
+                vmConfig: { vaBits, paBits, pageBytes, pteBytes },
+                vmResult,
+              })}
+            />
+          </div>
         </div>
       )}
 
@@ -1053,6 +1071,21 @@ export const CsLabView: React.FC<CsLabViewProps> = ({
               </div>
             </div>
           </section>
+
+          <CsLabAiExplainCard
+            tool="ieee"
+            title="Explain IEEE-754 Precision & 2's Complement Flags"
+            buttonLabel="Explain Output / Complexity"
+            reasoningEffort={reasoningEffort}
+            getPayload={() => ({
+              ieeePrecision,
+              ieeeInputMode,
+              ieeeInput,
+              ieeeResult,
+              twosConfig: { twosWidth, twosA, twosB, twosOp },
+              twosResult,
+            })}
+          />
         </div>
       )}
 
@@ -1311,6 +1344,21 @@ export const CsLabView: React.FC<CsLabViewProps> = ({
               </div>
             )}
           </section>
+
+          <CsLabAiExplainCard
+            tool="cn"
+            title="Explain IPv4 CIDR Subnets & Fragment Offsets"
+            buttonLabel="Explain Output / Complexity"
+            reasoningEffort={reasoningEffort}
+            getPayload={() => ({
+              cidrInput,
+              borrowBits,
+              cidrResult,
+              subnetCount: subnetSlices.length,
+              fragmentConfig: { datagramSize, headerSize, mtuSize },
+              fragResult,
+            })}
+          />
         </div>
       )}
 

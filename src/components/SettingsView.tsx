@@ -28,9 +28,14 @@ import {
   Camera,
   Trash2,
   X,
+  Sparkles,
+  Loader2,
+  Cpu,
 } from 'lucide-react';
 import type {
   AccentThemeId,
+  AiReasoningEffort,
+  AiUsageSnapshot,
   AuthUserSummary,
   ContentWidthMode,
   ExamSettings,
@@ -85,9 +90,11 @@ interface SettingsViewProps {
   onTriggerPwaInstall: () => void;
   onDismissPwaInstall: () => void;
   onOpenPwaGuide: () => void;
+  aiUsage?: AiUsageSnapshot;
+  onResetAiUsage?: () => void;
 }
 
-type SettingsTab = 'profile' | 'exam' | 'display' | 'study' | 'data' | 'app';
+type SettingsTab = 'profile' | 'ai' | 'exam' | 'display' | 'study' | 'data' | 'app';
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   state,
@@ -116,9 +123,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onTriggerPwaInstall,
   onDismissPwaInstall,
   onOpenPwaGuide,
+  aiUsage,
+  onResetAiUsage,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>('profile');
   const avatarFileInputRef = useRef<HTMLInputElement>(null);
+
+  // SubQ Savant connection test state
+  const [testingSubq, setTestingSubq] = useState(false);
+  const [subqTestResult, setSubqTestResult] = useState<{
+    ok: boolean;
+    connected: boolean;
+    model: string;
+    latencyMs: number;
+    statusMessage: string;
+    hasSubqKey?: boolean;
+    hasGeminiFallback?: boolean;
+  } | null>(null);
 
   const effectiveProfile = resolveEffectiveProfile(state.profile, user);
   const [profileDisplayName, setProfileDisplayName] = useState(
@@ -313,8 +334,57 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setCacheInfo(info);
   };
 
+  const handleTestSubqConnection = async () => {
+    if (testingSubq) return;
+    setTestingSubq(true);
+    try {
+      const resp = await fetch('/api/ai/test-subq');
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        connected?: boolean;
+        model?: string;
+        modelUsed?: string;
+        latencyMs?: number;
+        statusMessage?: string;
+        replyPreview?: string;
+        errorMessage?: string;
+        hasSubqKey?: boolean;
+        hasGeminiFallback?: boolean;
+        fallbackAvailable?: boolean;
+      };
+      const isConnected = Boolean(data.connected ?? data.ok);
+      const resolvedModel = data.model || data.modelUsed || 'subq-savant-1.4';
+      const resolvedLatency = typeof data.latencyMs === 'number' ? data.latencyMs : 0;
+      const resolvedMsg =
+        data.statusMessage ||
+        (isConnected
+          ? `Live ping succeeded${data.replyPreview ? ` ("${data.replyPreview}")` : ''}.`
+          : data.errorMessage || 'SubQ Savant connection unavailable.');
+      setSubqTestResult({
+        ok: isConnected,
+        connected: isConnected,
+        model: resolvedModel,
+        latencyMs: resolvedLatency,
+        statusMessage: resolvedMsg,
+        hasSubqKey: data.hasSubqKey,
+        hasGeminiFallback: data.hasGeminiFallback ?? data.fallbackAvailable,
+      });
+    } catch {
+      setSubqTestResult({
+        ok: false,
+        connected: false,
+        model: 'subq-savant-1.4',
+        latencyMs: 0,
+        statusMessage: 'Network error while testing SubQ Savant endpoint.',
+      });
+    } finally {
+      setTestingSubq(false);
+    }
+  };
+
   const tabs: Array<{ id: SettingsTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'profile', label: 'Profile', icon: User },
+    { id: 'ai', label: 'AI Engine', icon: Sparkles },
     { id: 'exam', label: 'Exam & Countdown', icon: CalendarClock },
     { id: 'display', label: 'Display & Navigation', icon: Monitor },
     { id: 'study', label: 'Study & Exam', icon: Sliders },
@@ -327,6 +397,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const isSimpleMode = Boolean(state.settings.simpleMode);
   const currentScale: UiScaleMode = state.settings.uiScale ?? 'default';
   const currentWidth: ContentWidthMode = state.settings.contentWidth ?? 'focused';
+  const currentAiEffort: AiReasoningEffort = state.settings.aiReasoningEffort ?? 'low';
+
+  const usageBudget = aiUsage?.budgetUsd ?? 15;
+  const usageCost = aiUsage?.estimatedCostUsd ?? 0;
+  const usagePct = Math.min(100, Math.max(0, usageBudget > 0 ? (usageCost / usageBudget) * 100 : 0));
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
@@ -352,7 +427,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div
           role="tablist"
           aria-label="Settings sections"
-          className="flex flex-nowrap items-center gap-1.5 overflow-x-auto no-scrollbar p-1.5 rounded-[22px] bg-[#EFE9DF] dark:bg-[#241D19] border border-[#E8E0D5] dark:border-[#2E2520]"
+          className="flex flex-nowrap items-center gap-1 overflow-x-auto no-scrollbar p-1.5 rounded-[22px] bg-[#EFE9DF] dark:bg-[#241D19] border border-[#E8E0D5] dark:border-[#2E2520]"
         >
           {tabs.map((tab) => {
             const Icon = tab.icon;
@@ -368,7 +443,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   setActiveTab(tab.id);
                   e.currentTarget.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
                 }}
-                className={`shrink-0 whitespace-nowrap md:flex-1 flex items-center justify-center gap-2 py-2 px-3.5 rounded-[16px] text-xs font-semibold transition-all press-tactile ${
+                className={`shrink-0 whitespace-nowrap flex items-center justify-center gap-1.5 py-2 px-2.5 sm:px-3 rounded-[16px] text-[11px] sm:text-xs font-semibold transition-all press-tactile ${
                   active
                     ? 'bg-white dark:bg-[#1C1714] text-[#6E261A] dark:text-[#E0A92E] shadow-xs'
                     : 'text-[#61554D] dark:text-[#A99B8E] hover:text-[#1C1613] dark:hover:text-[#F5F0E8]'
@@ -635,6 +710,198 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Sign In with Google
               </button>
             )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB AI: AI Engine (SubQ Savant) Status, Reasoning Effort & Live $15 Credit Tracker */}
+      {activeTab === 'ai' && (
+        <div className="space-y-5" data-testid="settings-ai-engine-panel">
+          <section
+            data-testid="settings-ai-engine-card"
+            className="rounded-[28px] squircle border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] p-6 shadow-warm space-y-6"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="h-11 w-11 rounded-[16px] bg-[#6E261A] dark:bg-[#9E3E2E] text-white flex items-center justify-center shrink-0 shadow-sm">
+                  <Cpu className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-display text-base sm:text-lg font-bold text-[#1C1613] dark:text-[#F5F0E8]">
+                      AI Engine (SubQ Savant)
+                    </h2>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#FDF6E3] dark:bg-[#2C2215] border border-[#EED89A] dark:border-[#5C441B] px-2.5 py-0.5 font-mono text-[10px] font-bold text-[#8B6209] dark:text-[#E0A92E]">
+                      subq-savant-1.4
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#61554D] dark:text-[#A99B8E] mt-0.5">
+                    Server-side primary engine for PYQ solving, Extra Questions, Sketchpad Vision, PDF extraction, Vault packs, CS Lab, and 7-Day Deep Audits.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={testingSubq}
+                data-testid="test-subq-connection-btn"
+                onClick={() => void handleTestSubqConnection()}
+                className="shrink-0 inline-flex items-center justify-center gap-1.5 h-10 px-5 rounded-full bg-[#6E261A] hover:bg-[#571C13] dark:bg-[#9E3E2E] text-white text-xs font-semibold shadow-sm press-tactile disabled:opacity-60 whitespace-nowrap"
+              >
+                {testingSubq ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                {testingSubq ? 'Testing...' : 'Test Connection'}
+              </button>
+            </div>
+
+            {subqTestResult && (
+              <div
+                data-testid="subq-connection-result"
+                className={`rounded-[20px] border p-4 text-xs flex items-start gap-2.5 ${
+                  subqTestResult.connected
+                    ? 'border-[#B9D6C2] dark:border-[#254A33] bg-[#EBF5EE] dark:bg-[#152B1D] text-[#2E5E3E] dark:text-[#7BB88F]'
+                    : 'border-[#EED89A] dark:border-[#5C441B] bg-[#FDF6E3] dark:bg-[#2C2215] text-[#8B6209] dark:text-[#E0A92E]'
+                }`}
+              >
+                {subqTestResult.connected ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-0.5">
+                  <div className="font-bold">
+                    {subqTestResult.connected
+                      ? `Connected · ${subqTestResult.model} · ${subqTestResult.latencyMs}ms`
+                      : `Connection Check · ${subqTestResult.model}`}
+                  </div>
+                  <div>{subqTestResult.statusMessage}</div>
+                </div>
+              </div>
+            )}
+
+            {/* Default Reasoning Effort Toggle */}
+            <div className="rounded-[22px] bg-[#FAF8F4] dark:bg-[#241D19] border border-[#E8E0D5] dark:border-[#2E2520] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold text-[#1C1613] dark:text-[#F5F0E8]">
+                    Default Reasoning Effort
+                  </h3>
+                  <p className="text-[11px] text-[#61554D] dark:text-[#A99B8E]">
+                    Choose fast low-effort responses for everyday sprints or high-effort multi-step reasoning for tough proofs.
+                  </p>
+                </div>
+                <div className="inline-flex items-center p-1 rounded-full bg-[#FFFFFF] dark:bg-[#1C1714] border border-[#E8E0D5] dark:border-[#2E2520]">
+                  {(
+                    [
+                      { id: 'low' as const, label: 'Fast (Low Effort)' },
+                      { id: 'high' as const, label: 'Deep (High Effort)' },
+                    ]
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`ai-effort-${opt.id}`}
+                      onClick={() => {
+                        onUpdateSettings({ aiReasoningEffort: opt.id });
+                        showSaved(`Default AI reasoning set to ${opt.label}.`);
+                      }}
+                      className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition-colors press-tactile ${
+                        currentAiEffort === opt.id
+                          ? 'bg-[#6E261A] dark:bg-[#9E3E2E] text-white'
+                          : 'text-[#61554D] dark:text-[#A99B8E] hover:text-[#1C1613] dark:hover:text-[#F5F0E8]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Live $15.00 Free-Credit Usage Tracker */}
+            <div className="rounded-[22px] bg-[#FAF8F4] dark:bg-[#241D19] border border-[#E8E0D5] dark:border-[#2E2520] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display text-sm font-bold text-[#1C1613] dark:text-[#F5F0E8]">
+                    Live API Credit Tracker
+                  </h3>
+                  <p className="text-[11px] text-[#61554D] dark:text-[#A99B8E]">
+                    Rates: $0.10/1M input · $0.01/1M cached · $0.20/1M image · $0.50/1M output
+                  </p>
+                </div>
+                {onResetAiUsage && (
+                  <button
+                    type="button"
+                    data-testid="reset-ai-usage-btn"
+                    onClick={() => {
+                      onResetAiUsage();
+                      showSaved('AI usage counter reset to $0.00.');
+                    }}
+                    className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full border border-[#E8E0D5] dark:border-[#352A24] bg-[#FFFFFF] dark:bg-[#1C1714] hover:border-[#C89216] text-xs font-semibold text-[#61554D] dark:text-[#D8CBB8] press-tactile"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset Counter
+                  </button>
+                )}
+              </div>
+
+              {/* Spend progress bar */}
+              <div className="space-y-1.5">
+                <div className="flex items-baseline justify-between font-mono text-xs tabular-nums">
+                  <span className="font-bold text-[#6E261A] dark:text-[#E0A92E]">
+                    ${usageCost.toFixed(4)} spent
+                  </span>
+                  <span className="text-[#61554D] dark:text-[#A99B8E]">
+                    out of ${usageBudget.toFixed(2)} credit ({usagePct.toFixed(2)}%)
+                  </span>
+                </div>
+                <div className="h-2.5 w-full rounded-full bg-[#E8E0D5] dark:bg-[#352A24] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#C89216] dark:bg-[#E0A92E] transition-all duration-300"
+                    style={{ width: `${Math.max(usageCost > 0 ? 2 : 0, usagePct)}%` }}
+                  />
+                </div>
+              </div>
+
+              {/* Token & Request Breakdown */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="rounded-[16px] border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] p-3">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C7E75]">
+                    Total Requests
+                  </div>
+                  <div className="mt-1 font-mono text-base font-bold tabular-nums text-[#1C1613] dark:text-[#F5F0E8]">
+                    {(aiUsage?.totalRequests ?? 0).toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-[16px] border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] p-3">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C7E75]">
+                    Input Tokens
+                  </div>
+                  <div className="mt-1 font-mono text-base font-bold tabular-nums text-[#1C1613] dark:text-[#F5F0E8]">
+                    {(aiUsage?.promptTokens ?? 0).toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-[16px] border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] p-3">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C7E75]">
+                    Cached Tokens
+                  </div>
+                  <div className="mt-1 font-mono text-base font-bold tabular-nums text-[#2E5E3E] dark:text-[#7BB88F]">
+                    {(aiUsage?.cachedTokens ?? 0).toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-[16px] border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] p-3">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C7E75]">
+                    Output Tokens
+                  </div>
+                  <div className="mt-1 font-mono text-base font-bold tabular-nums text-[#6E261A] dark:text-[#E0A92E]">
+                    {(aiUsage?.completionTokens ?? 0).toLocaleString()}
+                  </div>
+                </div>
+              </div>
+            </div>
           </section>
         </div>
       )}

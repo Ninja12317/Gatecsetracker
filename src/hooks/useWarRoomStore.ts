@@ -16,6 +16,7 @@ import {
 } from 'firebase/firestore';
 import type {
   AccentThemeId,
+  AiUsageSnapshot,
   AuthUserSummary,
   DailyProgressState,
   DailyTestRecord,
@@ -139,12 +140,41 @@ import {
   verifiedRecordToCommunityKeyDoc,
   type CommunityVerifiedKeyDoc,
 } from '../utils/communityKeys';
+import {
+  applyRemoteAiUsage,
+  readLocalAiUsage,
+  recordAiUsageFromResponse,
+  resetLocalAiUsage,
+  sanitizeAiUsageSnapshot,
+  subscribeAiUsage,
+} from '../utils/aiUsageTracker';
 
 const STORAGE_KEY = 'gate27_war_room_state_v2';
 const STANDALONE_ROUGH_WORK_KEY = 'standalone_rough_work';
 const USER_PROFILE_STORAGE_KEY = 'gate27_user_profile_v1';
+const GENERATED_QUESTIONS_STORAGE_KEY = 'gate27_generated_questions_v1';
 const SUBJECT_COOLDOWN_MS = 45_000;
 const TRAPS_COOLDOWN_MS = 10_000;
+
+function readLocalGeneratedQuestions(): Question[] {
+  try {
+    const raw = localStorage.getItem(GENERATED_QUESTIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return migrateLegacyQuestionList(parsed as Question[]);
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalGeneratedQuestions(questions: Question[]): void {
+  try {
+    localStorage.setItem(GENERATED_QUESTIONS_STORAGE_KEY, JSON.stringify(questions.slice(0, 500)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function readLocalUserProfile(): UserProfile {
   try {
@@ -369,6 +399,12 @@ export function useWarRoomStore() {
     loadLocalStandaloneRoughWork()
   );
 
+  // SubQ Savant live AI usage & generated Extra Practice 2027 questions
+  const [aiUsage, setAiUsage] = useState<AiUsageSnapshot>(() => readLocalAiUsage());
+  const [generatedQuestions, setGeneratedQuestions] = useState<Question[]>(() =>
+    readLocalGeneratedQuestions()
+  );
+
   const stateRef = useRef<WarRoomState>(state);
   stateRef.current = state;
   const communityDocsRef = useRef<Record<string, CommunityVerifiedKeyDoc>>({});
@@ -420,9 +456,46 @@ export function useWarRoomStore() {
     try {
       localStorage.setItem(STANDALONE_ROUGH_WORK_KEY, JSON.stringify(standaloneRoughWork));
     } catch {
-      // ignore localStorage quota errors
+      // ignore storage quota errors
     }
   }, [standaloneRoughWork]);
+
+  // Persist AI-generated extra practice questions locally
+  useEffect(() => {
+    writeLocalGeneratedQuestions(generatedQuestions);
+  }, [generatedQuestions]);
+
+  // Subscribe to global AI usage tracker updates and sync to Firestore when signed in
+  useEffect(() => {
+    return subscribeAiUsage((snapshot) => {
+      setAiUsage(snapshot);
+      const uid = userRef.current?.uid;
+      if (!uid) return;
+      void setDoc(
+        doc(db, 'users', uid, 'ai_usage', 'summary'),
+        {
+          ownerId: uid,
+          totalRequests: snapshot.totalRequests,
+          promptTokens: snapshot.promptTokens,
+          cachedTokens: snapshot.cachedTokens,
+          uncachedPromptTokens: snapshot.uncachedPromptTokens,
+          imageInputTokens: snapshot.imageInputTokens,
+          completionTokens: snapshot.completionTokens,
+          reasoningTokens: snapshot.reasoningTokens,
+          totalTokens: snapshot.totalTokens,
+          estimatedCostUsd: snapshot.estimatedCostUsd,
+          budgetUsd: snapshot.budgetUsd,
+          lastEngine: snapshot.lastEngine,
+          lastModel: snapshot.lastModel,
+          updatedAtMs: snapshot.updatedAtMs || Date.now(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      ).catch((err) => {
+        console.warn('AI usage Firestore sync skipped:', err);
+      });
+    });
+  }, []);
 
   // Sync BOTH GateR (khushit-shah/gater-frontend) AND Arshan (arshanalikhan/gate-cse) into unified IndexedDB cache
   const syncAllRepos = useCallback(
@@ -631,6 +704,7 @@ export function useWarRoomStore() {
       showLivePaceTimer: Boolean(s.settings.showLivePaceTimer ?? true),
       enableKeyboardShortcuts: Boolean(s.settings.enableKeyboardShortcuts ?? true),
       enableMobileSwipeNav: Boolean(s.settings.enableMobileSwipeNav ?? true),
+      aiReasoningEffort: s.settings.aiReasoningEffort === 'high' ? 'high' : 'low',
       lastAutopilotIstDate: (s.lastAutopilotIstDate || '').slice(0, 16),
       lastTrapsIstDate: (s.lastTrapsIstDate || '').slice(0, 16),
       bookmarkedQuestions: s.bookmarkedQuestions.slice(0, 200),
@@ -1065,6 +1139,12 @@ export function useWarRoomStore() {
                       typeof d.enableMobileSwipeNav === 'boolean'
                         ? d.enableMobileSwipeNav
                         : prev.settings.enableMobileSwipeNav,
+                    aiReasoningEffort:
+                      d.aiReasoningEffort === 'high'
+                        ? 'high'
+                        : d.aiReasoningEffort === 'low'
+                        ? 'low'
+                        : prev.settings.aiReasoningEffort ?? 'low',
                   },
                   lastAutopilotIstDate:
                     typeof d.lastAutopilotIstDate === 'string' ? d.lastAutopilotIstDate : '',
@@ -1676,6 +1756,69 @@ export function useWarRoomStore() {
             (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}/profile/main`)
           )
         );
+
+        // Real-time Generated Extra Questions listener (/users/{uid}/generated_questions)
+        unsubscribes.push(
+          onSnapshot(
+            query(collection(db, 'users', uid, 'generated_questions'), where('ownerId', '==', uid)),
+            (snap) => {
+              const genList: Question[] = [];
+              snap.forEach((docSnap) => {
+                const d = docSnap.data();
+                genList.push(
+                  migrateLegacyQuestion({
+                    id: docSnap.id,
+                    subjectId: d.subjectId as SubjectId,
+                    subtopic: String(d.subtopic ?? 'GATE 2027 Practice'),
+                    format: (d.format as Question['format']) || 'MCQ',
+                    marks: d.marks === 1 ? 1 : 2,
+                    difficulty: (d.difficulty as Question['difficulty']) || 'Medium',
+                    sourceTag: String(d.sourceTag ?? 'AI Practice 2027'),
+                    sourceUrl: d.sourceUrl ? String(d.sourceUrl) : undefined,
+                    sourceCategory: 'EXTRA_PRACTICE',
+                    sourceRepo: 'custom',
+                    year: Number(d.year ?? 2027),
+                    prompt: String(d.prompt ?? ''),
+                    codeSnippet: d.codeSnippet ? String(d.codeSnippet) : undefined,
+                    options:
+                      Array.isArray(d.options) && d.options.length > 0 ? d.options : undefined,
+                    correctOption: d.correctOption ? String(d.correctOption) : undefined,
+                    correctOptions:
+                      Array.isArray(d.correctOptions) && d.correctOptions.length > 0
+                        ? d.correctOptions
+                        : undefined,
+                    natAnswer: d.format === 'NAT' ? Number(d.natAnswer ?? 0) : undefined,
+                    natTolerance: d.format === 'NAT' ? Number(d.natTolerance ?? 0.01) : undefined,
+                    natUnit: d.natUnit ? String(d.natUnit) : undefined,
+                    explanation: String(d.explanation ?? ''),
+                    wrongOptionAnalysis: String(d.wrongOptionAnalysis ?? ''),
+                    fingerprint: d.fingerprint ? String(d.fingerprint) : undefined,
+                    hasAnswerKey: true,
+                    isCustom: true,
+                    verifiedByAi: true,
+                  })
+                );
+              });
+              setGeneratedQuestions(genList);
+            },
+            (err) =>
+              handleFirestoreError(err, OperationType.LIST, `users/${uid}/generated_questions`)
+          )
+        );
+
+        // Real-time AI Usage Summary listener (/users/{uid}/ai_usage/summary)
+        unsubscribes.push(
+          onSnapshot(
+            doc(db, 'users', uid, 'ai_usage', 'summary'),
+            (snap) => {
+              if (!snap.exists() || snap.metadata.hasPendingWrites) return;
+              const remote = sanitizeAiUsageSnapshot(snap.data());
+              const merged = applyRemoteAiUsage(remote);
+              setAiUsage(merged);
+            },
+            (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}/ai_usage/summary`)
+          )
+        );
       } catch (err) {
         setSyncStatus('error');
         console.error('Firestore bootstrap failed:', err);
@@ -1710,8 +1853,18 @@ export function useWarRoomStore() {
         ),
     }));
 
+    const generatedWithKeys = generatedQuestions.map((q) => ({
+      ...q,
+      sourceRepo: 'custom' as const,
+      sourceCategory: 'EXTRA_PRACTICE' as const,
+      sourceTag: q.sourceTag || 'AI Practice 2027',
+      year: q.year ?? 2027,
+      hasAnswerKey: true,
+      isCustom: true,
+    }));
+
     const combined: Question[] = [];
-    for (const list of [gaterQuestions, customWithKeys, curatedWithKeys]) {
+    for (const list of [gaterQuestions, generatedWithKeys, customWithKeys, curatedWithKeys]) {
       for (const q of list) {
         const verified = verifiedMap[q.id];
         combined.push(verified ? applyVerifiedAnswer(q, verified) : q);
@@ -1719,7 +1872,7 @@ export function useWarRoomStore() {
     }
 
     return deduplicateQuestionPool(combined);
-  }, [gaterQuestions, state.customQuestions, state.verifiedAnswers]);
+  }, [gaterQuestions, generatedQuestions, state.customQuestions, state.verifiedAnswers]);
 
   allQuestionsRef.current = allQuestions;
 
@@ -2749,18 +2902,35 @@ export function useWarRoomStore() {
     [allQuestions, recordQuestionAttempt, persistDailyProgress]
   );
 
-  const verifySinglePyqWithAi = useCallback(
+  const solveSinglePyqWithAi = useCallback(
     async (
-      question: Question
+      question: Question,
+      options?: { autoSave?: boolean; reasoningEffort?: 'low' | 'high' }
     ): Promise<{
       ok: boolean;
       verified?: VerifiedAnswerRecord;
+      solution?: {
+        correctAnswer: string;
+        questionType: 'MCQ' | 'MSQ' | 'NAT';
+        correctOption: string;
+        correctOptions: string[];
+        natAnswer: number;
+        natTolerance: number;
+        confidence: 'high' | 'medium' | 'low';
+        stepsMarkdown: string;
+        optionElimination: string;
+        shortcutTip: string;
+      };
+      engine?: string;
       modelUsed?: string;
+      imagesAnalyzed?: number;
       quotaExceeded?: boolean;
       message: string;
     }> => {
       try {
-        const resp = await fetch('/api/verify-single-pyq', {
+        const effort =
+          options?.reasoningEffort ?? stateRef.current.settings.aiReasoningEffort ?? 'low';
+        const resp = await fetch('/api/ai/solve-pyq', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2772,70 +2942,280 @@ export function useWarRoomStore() {
             marks: question.marks,
             options: question.optionsExtracted ? question.options ?? [] : [],
             sourceUrl: question.sourceUrl || '',
+            reasoningEffort: effort,
           }),
         });
         const data = (await resp.json()) as {
           ok: boolean;
+          engine?: string;
           modelUsed?: string;
-          quotaExceeded?: boolean;
-          message?: string;
-          verified?: {
-            format: 'MCQ' | 'MSQ' | 'NAT';
-            correctOption?: string;
-            correctOptions?: string[];
-            natAnswer?: number;
-            natTolerance?: number;
-            explanation: string;
-            wrongOptionAnalysis: string;
+          imagesAnalyzed?: number;
+          statusCode?: number;
+          errorMessage?: string;
+          usage?: Record<string, number>;
+          solution?: {
+            correctAnswer: string;
+            questionType: 'MCQ' | 'MSQ' | 'NAT';
+            correctOption: string;
+            correctOptions: string[];
+            natAnswer: number;
+            natTolerance: number;
+            confidence: 'high' | 'medium' | 'low';
+            stepsMarkdown: string;
+            optionElimination: string;
+            shortcutTip: string;
           };
         };
 
-        if (data.quotaExceeded) {
-          const msg =
-            data.message ||
-            'Temporarily busy — try again in a moment, or enter the official key manually.';
-          setQuotaNotice(msg);
-          return { ok: false, quotaExceeded: true, message: msg };
-        }
+        recordAiUsageFromResponse(data);
 
-        if (!data.ok || !data.verified) {
+        if (!data.ok || !data.solution) {
+          const quotaExceeded = data.statusCode === 429 || data.statusCode === 402;
           return {
             ok: false,
-            message: data.message || 'Unable to verify this question automatically.',
+            quotaExceeded,
+            engine: data.engine,
+            modelUsed: data.modelUsed,
+            message:
+              data.errorMessage ||
+              'Unable to solve this question right now. Check AI Engine status in Settings.',
           };
         }
 
-        const saved = await saveVerifiedAnswer({
-          questionId: question.id,
-          format: data.verified.format,
-          correctOption: data.verified.correctOption || undefined,
-          correctOptions:
-            data.verified.correctOptions && data.verified.correctOptions.length > 0
-              ? data.verified.correctOptions
-              : undefined,
-          natAnswer: data.verified.format === 'NAT' ? data.verified.natAnswer : undefined,
-          natTolerance: data.verified.format === 'NAT' ? data.verified.natTolerance : undefined,
-          explanation: data.verified.explanation,
-          wrongOptionAnalysis: data.verified.wrongOptionAnalysis,
-          source: 'ai',
-        });
+        const sol = data.solution;
+        const combinedWrongAnalysis = [
+          sol.optionElimination,
+          sol.shortcutTip ? `Shortcut / Exam Tip: ${sol.shortcutTip}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        let saved: VerifiedAnswerRecord | undefined;
+        if (options?.autoSave) {
+          saved = await saveVerifiedAnswer({
+            questionId: question.id,
+            format: sol.questionType,
+            correctOption: sol.correctOption || undefined,
+            correctOptions: sol.correctOptions.length > 0 ? sol.correctOptions : undefined,
+            natAnswer: sol.questionType === 'NAT' ? sol.natAnswer : undefined,
+            natTolerance: sol.questionType === 'NAT' ? sol.natTolerance : undefined,
+            explanation: sol.stepsMarkdown,
+            wrongOptionAnalysis: combinedWrongAnalysis,
+            source: 'ai',
+          });
+        }
 
         setQuotaNotice('');
         return {
           ok: true,
           verified: saved,
+          solution: sol,
+          engine: data.engine,
           modelUsed: data.modelUsed,
-          message: 'Answer key verified and saved permanently.',
+          imagesAnalyzed: data.imagesAnalyzed,
+          message: options?.autoSave
+            ? 'Solved & saved to shared verified keys.'
+            : 'Solved with SubQ Savant.',
         };
       } catch {
         return {
           ok: false,
-          message: 'Verification service unreachable right now — you can enter the key manually.',
+          message: 'AI solver service unreachable right now — you can enter the key manually.',
         };
       }
     },
     [saveVerifiedAnswer]
   );
+
+  const verifySinglePyqWithAi = useCallback(
+    async (question: Question) => {
+      return solveSinglePyqWithAi(question, { autoSave: true });
+    },
+    [solveSinglePyqWithAi]
+  );
+
+  const solveBatchPendingPyqs = useCallback(
+    async (
+      pendingQuestions: Question[],
+      options?: { autoSave?: boolean }
+    ): Promise<{
+      ok: boolean;
+      solutions: Array<{
+        questionId: string;
+        questionType: 'MCQ' | 'MSQ' | 'NAT';
+        correctAnswer: string;
+        correctOption: string;
+        correctOptions: string[];
+        natAnswer: number;
+        natTolerance: number;
+        confidence: 'high' | 'medium' | 'low';
+        stepsMarkdown: string;
+        optionElimination: string;
+        shortcutTip: string;
+      }>;
+      engine?: string;
+      modelUsed?: string;
+      message: string;
+    }> => {
+      if (pendingQuestions.length === 0) {
+        return { ok: true, solutions: [], message: 'No pending questions to solve.' };
+      }
+      try {
+        const resp = await fetch('/api/ai/solve-batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            questions: pendingQuestions.slice(0, 25).map((q) => ({
+              id: q.id,
+              title: q.title || q.sourceTag,
+              format: q.format,
+              prompt: q.prompt,
+              bodyHtml: q.bodyHtml || '',
+              options: q.optionsExtracted ? q.options ?? [] : [],
+              subjectId: q.subjectId,
+            })),
+          }),
+        });
+        const data = (await resp.json()) as {
+          ok: boolean;
+          engine?: string;
+          modelUsed?: string;
+          errorMessage?: string;
+          usage?: Record<string, number>;
+          solutions?: Array<{
+            questionId: string;
+            questionType: 'MCQ' | 'MSQ' | 'NAT';
+            correctAnswer: string;
+            correctOption: string;
+            correctOptions: string[];
+            natAnswer: number;
+            natTolerance: number;
+            confidence: 'high' | 'medium' | 'low';
+            stepsMarkdown: string;
+            optionElimination: string;
+            shortcutTip: string;
+          }>;
+        };
+
+        recordAiUsageFromResponse(data);
+
+        if (!data.ok || !Array.isArray(data.solutions) || data.solutions.length === 0) {
+          return {
+            ok: false,
+            solutions: [],
+            engine: data.engine,
+            modelUsed: data.modelUsed,
+            message: data.errorMessage || 'Batch solve failed. Check Settings → AI Engine.',
+          };
+        }
+
+        if (options?.autoSave) {
+          for (const sol of data.solutions) {
+            const combinedWrong = [
+              sol.optionElimination,
+              sol.shortcutTip ? `Shortcut / Exam Tip: ${sol.shortcutTip}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n\n');
+            await saveVerifiedAnswer({
+              questionId: sol.questionId,
+              format: sol.questionType,
+              correctOption: sol.correctOption || undefined,
+              correctOptions: sol.correctOptions.length > 0 ? sol.correctOptions : undefined,
+              natAnswer: sol.questionType === 'NAT' ? sol.natAnswer : undefined,
+              natTolerance: sol.questionType === 'NAT' ? sol.natTolerance : undefined,
+              explanation: sol.stepsMarkdown,
+              wrongOptionAnalysis: combinedWrong,
+              source: 'ai',
+            });
+          }
+        }
+
+        return {
+          ok: true,
+          solutions: data.solutions,
+          engine: data.engine,
+          modelUsed: data.modelUsed,
+          message: `Solved ${data.solutions.length} pending question(s) in one batch.`,
+        };
+      } catch {
+        return {
+          ok: false,
+          solutions: [],
+          message: 'Network error while running batch solve.',
+        };
+      }
+    },
+    [saveVerifiedAnswer]
+  );
+
+  const saveGeneratedQuestionsToBank = useCallback(async (questions: Question[]): Promise<number> => {
+    if (!questions.length) return 0;
+    const normalized = questions.map((q) => ({
+      ...q,
+      year: q.year ?? 2027,
+      sourceTag: q.sourceTag || 'AI Practice 2027',
+      sourceCategory: 'EXTRA_PRACTICE' as const,
+      sourceRepo: 'custom' as const,
+      hasAnswerKey: true,
+      isCustom: true,
+      verifiedByAi: true,
+      fingerprint: q.fingerprint || computeQuestionFingerprint(q.prompt),
+    }));
+
+    setGeneratedQuestions((prev) => {
+      const existingIds = new Set(prev.map((x) => x.id));
+      const existingFps = new Set(prev.map((x) => x.fingerprint).filter(Boolean));
+      const fresh = normalized.filter(
+        (q) => !existingIds.has(q.id) && (!q.fingerprint || !existingFps.has(q.fingerprint))
+      );
+      return [...fresh, ...prev].slice(0, 500);
+    });
+
+    const uid = userRef.current?.uid;
+    if (uid) {
+      for (const q of normalized) {
+        const docId = sanitizeDocId(q.id);
+        const path = `users/${uid}/generated_questions/${docId}`;
+        try {
+          await setDoc(doc(db, 'users', uid, 'generated_questions', docId), {
+            ownerId: uid,
+            subjectId: q.subjectId,
+            subtopic: (q.subtopic || 'GATE 2027 Practice').slice(0, 160),
+            format: q.format,
+            marks: q.marks === 1 ? 1 : 2,
+            difficulty: q.difficulty || 'Medium',
+            sourceTag: (q.sourceTag || 'AI Practice 2027').slice(0, 120),
+            sourceUrl: (q.sourceUrl || '').slice(0, 500),
+            sourceCategory: 'EXTRA_PRACTICE',
+            year: 2027,
+            prompt: q.prompt.slice(0, 4000),
+            codeSnippet: (q.codeSnippet || '').slice(0, 4000),
+            options: q.format === 'NAT' ? [] : (q.options ?? []).slice(0, 6),
+            correctOption: q.format === 'MCQ' ? (q.correctOption || '').slice(0, 4) : '',
+            correctOptions: q.format === 'MSQ' ? (q.correctOptions ?? []).slice(0, 6) : [],
+            natAnswer: q.format === 'NAT' ? Number(q.natAnswer ?? 0) : 0,
+            natTolerance:
+              q.format === 'NAT' ? Math.max(0, Math.min(100, Number(q.natTolerance ?? 0.01))) : 0,
+            natUnit: q.format === 'NAT' ? (q.natUnit || '').slice(0, 40) : '',
+            explanation: (q.explanation || 'Step-by-step proof.').slice(0, 5000),
+            wrongOptionAnalysis: (q.wrongOptionAnalysis || '').slice(0, 3000),
+            fingerprint: (q.fingerprint || '').slice(0, 128),
+            createdAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, path);
+        }
+      }
+    }
+
+    return normalized.length;
+  }, []);
+
+  const resetAiUsage = useCallback(() => {
+    const empty = resetLocalAiUsage();
+    setAiUsage(empty);
+  }, []);
 
   const toggleQuestionBookmark = useCallback(
     (questionId: string) => {
@@ -4297,6 +4677,12 @@ export function useWarRoomStore() {
     syncAllRepos,
     saveVerifiedAnswer,
     verifySinglePyqWithAi,
+    solveSinglePyqWithAi,
+    solveBatchPendingPyqs,
+    saveGeneratedQuestionsToBank,
+    generatedQuestions,
+    aiUsage,
+    resetAiUsage,
     runDailyAutopilot,
     fetchMoreSubjectPyqs,
     ingestPublicUrl,

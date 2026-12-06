@@ -10,7 +10,13 @@ import {
   Grid3X3,
   Check,
   Image as ImageIcon,
+  Sparkles,
+  Loader2,
+  AlertTriangle,
+  X,
 } from 'lucide-react';
+import { recordAiUsageFromResponse } from '../utils/aiUsageTracker';
+import { MathText } from './MathText';
 
 interface SketchpadProps {
   questionId: string;
@@ -57,6 +63,15 @@ export const Sketchpad: React.FC<SketchpadProps> = React.memo(
     const [isDrawing, setIsDrawing] = useState(false);
     const [savedNotice, setSavedNotice] = useState(false);
     const [showSavedPreview, setShowSavedPreview] = useState(false);
+    const [aiChecking, setAiChecking] = useState(false);
+    const [aiError, setAiError] = useState('');
+    const [aiFeedback, setAiFeedback] = useState<{
+      verdict: string;
+      mistakesFound: string[];
+      correctedStepsMarkdown: string;
+      finalAnswer: string;
+      modelUsed?: string;
+    } | null>(null);
 
     const activeStrokeRef = useRef<Stroke | null>(null);
     const strokesRef = useRef<Stroke[]>([]);
@@ -71,6 +86,8 @@ export const Sketchpad: React.FC<SketchpadProps> = React.memo(
       setRedoStack([]);
       setSavedNotice(false);
       setShowSavedPreview(false);
+      setAiError('');
+      setAiFeedback(null);
     }, [questionId]);
 
     // Cancel any pending rAF on unmount
@@ -289,6 +306,51 @@ export const Sketchpad: React.FC<SketchpadProps> = React.memo(
       window.setTimeout(() => setSavedNotice(false), 2000);
     };
 
+    const handleCheckWorkWithAi = async () => {
+      const canvas = canvasRef.current;
+      if (!canvas || aiChecking) return;
+      setAiChecking(true);
+      setAiError('');
+      try {
+        const imageDataUri = canvas.toDataURL('image/jpeg', 0.85);
+        const resp = await fetch('/api/ai/check-image', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageDataUri,
+            mode: 'check_work',
+            contextText: `PYQ Rough Work for question ${questionId}`,
+          }),
+        });
+        const data = (await resp.json()) as {
+          ok: boolean;
+          verdict?: string;
+          mistakesFound?: string[];
+          correctedStepsMarkdown?: string;
+          finalAnswer?: string;
+          modelUsed?: string;
+          usage?: Record<string, number>;
+          errorMessage?: string;
+        };
+        recordAiUsageFromResponse(data);
+        if (!data.ok) {
+          setAiError(data.errorMessage || 'Could not inspect rough work right now.');
+          return;
+        }
+        setAiFeedback({
+          verdict: data.verdict || 'solved',
+          mistakesFound: Array.isArray(data.mistakesFound) ? data.mistakesFound : [],
+          correctedStepsMarkdown: data.correctedStepsMarkdown || '',
+          finalAnswer: data.finalAnswer || '',
+          modelUsed: data.modelUsed,
+        });
+      } catch {
+        setAiError('Network error while checking sketch.');
+      } finally {
+        setAiChecking(false);
+      }
+    };
+
     return (
       <div
         data-testid="rough-work-sketchpad"
@@ -450,15 +512,77 @@ export const Sketchpad: React.FC<SketchpadProps> = React.memo(
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={handleSave}
-            className="inline-flex items-center gap-1.5 h-8 px-4 rounded-full bg-[#6E261A] hover:bg-[#571C13] dark:bg-[#9E3E2E] dark:hover:bg-[#B54A38] text-white text-xs font-semibold press-tactile"
-          >
-            {savedNotice ? <Check className="h-3.5 w-3.5" /> : <Save className="h-3.5 w-3.5" />}
-            {savedNotice ? 'Sketch Saved' : 'Save Sketch'}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={aiChecking}
+              data-testid="pyq-sketchpad-check-work-btn"
+              onClick={() => void handleCheckWorkWithAi()}
+              className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full border border-[#EED89A] dark:border-[#5C441B] bg-[#FDF6E3] dark:bg-[#2C2215] hover:bg-[#F7EAC2] text-[#8B6209] dark:text-[#E0A92E] text-xs font-semibold press-tactile disabled:opacity-60"
+            >
+              {aiChecking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+              {aiChecking ? 'Checking...' : 'Check Work (AI)'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSave}
+              className="inline-flex items-center gap-1.5 h-8 px-4 rounded-full bg-[#6E261A] hover:bg-[#571C13] dark:bg-[#9E3E2E] dark:hover:bg-[#B54A38] text-white text-xs font-semibold press-tactile"
+            >
+              {savedNotice ? <Check className="h-3.5 w-3.5" /> : <Save className="h-3.5 w-3.5" />}
+              {savedNotice ? 'Sketch Saved' : 'Save Sketch'}
+            </button>
+          </div>
         </div>
+
+        {(aiError || aiFeedback) && (
+          <div className="p-4 border-t border-[#E8E0D5] dark:border-[#2E2520] bg-[#FAF8F4] dark:bg-[#171210] space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-[#6E261A] dark:text-[#E0A92E] inline-flex items-center gap-1.5">
+                <Sparkles className="h-3.5 w-3.5" />
+                AI Rough-Work Check {aiFeedback?.verdict ? `· ${aiFeedback.verdict.replace('_', ' ')}` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setAiError('');
+                  setAiFeedback(null);
+                }}
+                aria-label="Dismiss AI check"
+                className="p-1 rounded-full text-[#61554D] hover:text-[#1C1613]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {aiError && (
+              <div className="flex items-start gap-1.5 text-[#B83227] dark:text-[#F08A80]">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                <span>{aiError}</span>
+              </div>
+            )}
+            {aiFeedback && (
+              <div className="space-y-2 text-[#1C1613] dark:text-[#F5F0E8]">
+                {aiFeedback.mistakesFound.length > 0 && (
+                  <ul className="list-disc pl-4 space-y-0.5 text-[#B83227] dark:text-[#F08A80]">
+                    {aiFeedback.mistakesFound.map((m, i) => (
+                      <li key={i}>
+                        <MathText text={m} inline />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {aiFeedback.correctedStepsMarkdown && (
+                  <MathText text={aiFeedback.correctedStepsMarkdown} />
+                )}
+                {aiFeedback.finalAnswer && (
+                  <div className="font-semibold text-[#2E5E3E] dark:text-[#7BB88F]">
+                    Answer: <MathText text={aiFeedback.finalAnswer} inline />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {showSavedPreview && savedSketchUrl && (
           <div className="p-4 border-t border-[#E8E0D5] dark:border-[#2E2520] bg-[#FAF8F4] dark:bg-[#130F0D]">

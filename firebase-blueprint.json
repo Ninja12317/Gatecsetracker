@@ -88,6 +88,10 @@
         "showLivePaceTimer": { "type": "boolean" },
         "enableKeyboardShortcuts": { "type": "boolean" },
         "enableMobileSwipeNav": { "type": "boolean" },
+        "aiReasoningEffort": {
+          "type": "string",
+          "enum": ["low", "high"]
+        },
         "bookmarkedQuestions": {
           "type": "array",
           "description": "Bounded list of up to 200 bookmarked question IDs."
@@ -1041,6 +1045,80 @@
         }
       },
       "required": ["questionId", "correctAnswer", "updatedAt"]
+    },
+    "GeneratedQuestion": {
+      "title": "GeneratedQuestion",
+      "description": "AI-generated GATE CSE 2027 extra practice question stored privately per user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "subjectId": {
+          "type": "string",
+          "enum": ["ga", "em", "dl", "coa", "cprog", "ds", "algo", "toc", "cd", "os", "dbms", "cn"]
+        },
+        "subtopic": { "type": "string", "maxLength": 160 },
+        "format": { "type": "string", "enum": ["MCQ", "MSQ", "NAT"] },
+        "marks": { "type": "number" },
+        "difficulty": { "type": "string", "enum": ["Easy", "Medium", "Hard"] },
+        "sourceTag": { "type": "string", "maxLength": 120 },
+        "sourceUrl": { "type": "string", "maxLength": 500 },
+        "sourceCategory": { "type": "string", "enum": ["EXTRA_PRACTICE"] },
+        "year": { "type": "number" },
+        "prompt": { "type": "string", "maxLength": 4000 },
+        "codeSnippet": { "type": "string", "maxLength": 4000 },
+        "options": { "type": "array" },
+        "correctOption": { "type": "string", "maxLength": 4 },
+        "correctOptions": { "type": "array" },
+        "natAnswer": { "type": "number" },
+        "natTolerance": { "type": "number" },
+        "natUnit": { "type": "string", "maxLength": 40 },
+        "explanation": { "type": "string", "maxLength": 5000 },
+        "wrongOptionAnalysis": { "type": "string", "maxLength": 3000 },
+        "fingerprint": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "subjectId", "subtopic", "format", "marks", "difficulty",
+        "sourceTag", "sourceUrl", "sourceCategory", "year", "prompt", "codeSnippet",
+        "options", "correctOption", "correctOptions", "natAnswer", "natTolerance",
+        "natUnit", "explanation", "wrongOptionAnalysis", "fingerprint", "createdAt"
+      ]
+    },
+    "AiUsageSummary": {
+      "title": "AiUsageSummary",
+      "description": "Cumulative per-user AI token and estimated credit usage summary.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "totalRequests": { "type": "number" },
+        "promptTokens": { "type": "number" },
+        "cachedTokens": { "type": "number" },
+        "uncachedPromptTokens": { "type": "number" },
+        "imageInputTokens": { "type": "number" },
+        "completionTokens": { "type": "number" },
+        "reasoningTokens": { "type": "number" },
+        "totalTokens": { "type": "number" },
+        "estimatedCostUsd": { "type": "number" },
+        "budgetUsd": { "type": "number" },
+        "lastEngine": { "type": "string", "maxLength": 40 },
+        "lastModel": { "type": "string", "maxLength": 80 },
+        "updatedAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "totalRequests", "promptTokens", "cachedTokens",
+        "uncachedPromptTokens", "imageInputTokens", "completionTokens",
+        "reasoningTokens", "totalTokens", "estimatedCostUsd", "budgetUsd",
+        "lastEngine", "lastModel", "updatedAtMs", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1123,6 +1201,14 @@
     "/users/{userId}/profile/{profileId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "User profile details (display name, target goal, bio, and compressed <25KB avatar data URL)."
+    },
+    "/users/{userId}/generated_questions/{questionId}": {
+      "schema": { "$ref": "#/entities/GeneratedQuestion" },
+      "description": "Private AI-generated GATE 2027 extra practice questions saved by the user."
+    },
+    "/users/{userId}/ai_usage/{docId}": {
+      "schema": { "$ref": "#/entities/AiUsageSummary" },
+      "description": "Per-user AI request, token, and credit usage tracker synced across devices."
     },
     "/verified_keys/{questionId}": {
       "schema": { "$ref": "#/entities/CommunityVerifiedKey" },

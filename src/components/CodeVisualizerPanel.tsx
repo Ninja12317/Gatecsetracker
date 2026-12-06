@@ -29,6 +29,7 @@ import {
   executeCCodeLocally,
   extractCodeFromPyq,
 } from '../utils/cCodeInterpreter';
+import { CsLabAiExplainCard } from './CsLabAiExplainCard';
 
 interface CodeVisualizerPanelProps {
   questionId: string;
@@ -835,6 +836,20 @@ export const CodeVisualizerPanel: React.FC<CodeVisualizerPanelProps> = ({
           </div>
         </div>
       )}
+
+      <CsLabAiExplainCard
+        tool="code_runner"
+        title="Explain C Code Output & Complexity"
+        buttonLabel="Explain Output / Complexity"
+        getPayload={() => ({
+          code,
+          stdout: activeFrame?.outputSoFar || '',
+          totalSteps: result?.frames.length ?? 0,
+          activeLine: activeFrame?.line ?? null,
+          variables: activeFrame?.variables ?? {},
+          callStack: activeFrame?.callStack ?? [],
+        })}
+      />
     </div>
   );
 };

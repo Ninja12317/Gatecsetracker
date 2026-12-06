@@ -89,6 +89,10 @@ export default function App() {
   const [resetPyqStudioTabTrigger, setResetPyqStudioTabTrigger] = useState(0);
   const [settingsFocusProfileToken, setSettingsFocusProfileToken] = useState(0);
   const [conceptDrillContext, setConceptDrillContext] = useState<ConceptDrillContext | null>(null);
+  const [extraGeneratorRequest, setExtraGeneratorRequest] = useState<{
+    nonce: number;
+    subjectId: SubjectId | 'weak_mix';
+  } | null>(null);
   const [confirmExitTimedTestOpen, setConfirmExitTimedTestOpen] = useState(false);
 
   const [pyqSessionInfo, setPyqSessionInfo] = useState<{
@@ -280,6 +284,17 @@ export default function App() {
         subContext: `subject:${subjectId}`,
         label: SUBJECT_MAP[subjectId]?.shortName ?? 'Subject',
       });
+    },
+    [navigateTo]
+  );
+
+  const handleOpenExtraGeneratorForSubject = useCallback(
+    (subjectId: SubjectId) => {
+      navigateTo('pyq', {
+        subContext: `pyq:extra_${subjectId}`,
+        label: `${SUBJECT_MAP[subjectId]?.code ?? subjectId.toUpperCase()} Extra Qs`,
+      });
+      setExtraGeneratorRequest({ nonce: Date.now(), subjectId });
     },
     [navigateTo]
   );
@@ -653,6 +668,7 @@ export default function App() {
               onSetConfidence={store.setSubtopicConfidence}
               onMarkRevised={store.markSubtopicRevised}
               onSaveNotes={store.saveSubtopicNotes}
+              onOpenExtraGenerator={handleOpenExtraGeneratorForSubject}
             />
           )}
 
@@ -687,6 +703,9 @@ export default function App() {
               onNotify={handlePdfDownloadSuccess}
               onSaveVerifiedAnswer={store.saveVerifiedAnswer}
               onVerifySinglePyq={store.verifySinglePyqWithAi}
+              onSolveBatchPending={store.solveBatchPendingPyqs}
+              onSaveGeneratedQuestions={store.saveGeneratedQuestionsToBank}
+              extraGeneratorRequest={extraGeneratorRequest}
               onFetchSubjectPyqs={store.fetchMoreSubjectPyqs}
               onIngestPublicUrl={store.ingestPublicUrl}
               onRecordAttempt={store.recordQuestionAttempt}
@@ -717,6 +736,7 @@ export default function App() {
           {activeView === 'cslab' && (
             <CsLabView
               standaloneTraceTable={store.state.traceTables['cs_lab_sandbox']}
+              reasoningEffort={store.state.settings.aiReasoningEffort ?? 'low'}
               onSaveTraceTable={store.saveTraceTable}
               onDeleteTraceTable={store.deleteTraceTable}
             />
@@ -755,6 +775,9 @@ export default function App() {
             <MockAnalyticsView
               mocks={store.state.mocks}
               progress={store.state.progress}
+              mistakes={store.state.mistakes}
+              allQuestions={store.allQuestions}
+              reasoningEffort={store.state.settings.aiReasoningEffort ?? 'high'}
               theme={store.state.theme}
               accentTheme={accentTheme}
               onAddMock={store.addMockTest}
@@ -792,6 +815,8 @@ export default function App() {
               onTriggerPwaInstall={() => void pwa.triggerInstall()}
               onDismissPwaInstall={pwa.dismissInstall}
               onOpenPwaGuide={pwa.openGuide}
+              aiUsage={store.aiUsage}
+              onResetAiUsage={store.resetAiUsage}
             />
           )}
         </main>
@@ -928,6 +953,7 @@ export default function App() {
           onSaveRoughWork={store.saveStandaloneRoughWork}
           accentTheme={accentTheme}
           isDark={store.state.theme === 'dark'}
+          reasoningEffort={store.state.settings.aiReasoningEffort ?? 'low'}
         />
 
         <CalculatorDrawer

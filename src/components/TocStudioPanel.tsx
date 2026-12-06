@@ -21,6 +21,7 @@ import {
   Info,
 } from 'lucide-react';
 import { MathText } from './MathText';
+import { CsLabAiExplainCard } from './CsLabAiExplainCard';
 import {
   EPSILON,
   GATE_AUTOMATON_PRESETS,
@@ -2087,6 +2088,20 @@ export const TocStudioPanel: React.FC = () => {
           </div>
         </div>
       )}
+
+      <CsLabAiExplainCard
+        tool="toc"
+        title="Explain Automaton / PDA / Language Classification"
+        buttonLabel="Explain Output / Complexity"
+        getPayload={() => ({
+          activeMode: mode,
+          automatonName: automaton.name,
+          stateCount: automaton.states.length,
+          transitionCount: automaton.transitions.length,
+          testString,
+          regexInput,
+        })}
+      />
     </div>
   );
 };

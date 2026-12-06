@@ -68,6 +68,7 @@ interface PyqTestBuilderProps {
   onStartGaSprint?: () => void;
   onRequestPdfExport: (req: PdfExportRequest) => void;
   onNotify?: (msg: string) => void;
+  onOpenExtraGenerator?: (initialSubject?: SubjectId | 'weak_mix') => void;
 }
 
 const YEAR_PRESETS: Array<{ id: YearRangePreset; label: string }> = [
@@ -112,6 +113,7 @@ export const PyqTestBuilder: React.FC<PyqTestBuilderProps> = ({
   onStartGaSprint,
   onRequestPdfExport,
   onNotify,
+  onOpenExtraGenerator,
 }) => {
   const [selectedSubjects, setSelectedSubjects] = useState<SubjectId[]>([]);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
@@ -394,6 +396,22 @@ export const PyqTestBuilder: React.FC<PyqTestBuilderProps> = ({
             />
             <span>Refresh Bank</span>
           </button>
+
+          {onOpenExtraGenerator && (
+            <button
+              type="button"
+              data-testid="open-extra-questions-generator-btn"
+              onClick={() =>
+                onOpenExtraGenerator(
+                  selectedSubjects.length === 1 ? selectedSubjects[0] : 'algo'
+                )
+              }
+              className="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 h-8 px-3.5 sm:px-4 rounded-full bg-[#6E261A] hover:bg-[#571C13] dark:bg-[#9E3E2E] text-[#FAF8F4] text-xs font-semibold press-tactile"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[#E0A92E]" />
+              <span>Generate Extra Questions</span>
+            </button>
+          )}
 
           <button
             type="button"

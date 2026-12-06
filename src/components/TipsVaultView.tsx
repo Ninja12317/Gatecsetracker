@@ -48,6 +48,7 @@ import {
   type VaultPyqMatchResult,
 } from '../utils/vaultMatcher';
 import { downloadVaultCheatSheetPdf } from '../utils/pdfExporter';
+import { recordAiUsageFromResponse } from '../utils/aiUsageTracker';
 import { CodeBlock } from './CodeBlock';
 import { FormulaBlock, MathText } from './MathText';
 
@@ -188,6 +189,12 @@ export const TipsVaultView: React.FC<TipsVaultViewProps> = ({
   const [githubModalOpen, setGithubModalOpen] = useState(false);
   const [packsModalOpen, setPacksModalOpen] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [aiGenModalOpen, setAiGenModalOpen] = useState(false);
+  const [aiGenSubject, setAiGenSubject] = useState<GateSubject>('os');
+  const [aiGenCount, setAiGenCount] = useState<5 | 10 | 20>(10);
+  const [aiGenFocus, setAiGenFocus] = useState('');
+  const [aiGenLoading, setAiGenLoading] = useState(false);
+  const [aiGenError, setAiGenError] = useState('');
   const [localToast, setLocalToast] = useState<string>('');
   const [exportingPdf, setExportingPdf] = useState(false);
 
@@ -439,6 +446,50 @@ export const TipsVaultView: React.FC<TipsVaultViewProps> = ({
     showToast('Added custom card to your permanent Vault.');
   };
 
+  const handleGenerateAiVaultPack = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (aiGenLoading) return;
+    setAiGenLoading(true);
+    setAiGenError('');
+    try {
+      const resp = await fetch('/api/ai/generate-vault-pack', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subjectId: aiGenSubject,
+          count: aiGenCount,
+          focusArea: aiGenFocus.trim() || undefined,
+        }),
+      });
+      const data = (await resp.json()) as {
+        ok: boolean;
+        pack?: VaultPack;
+        addedCards?: number;
+        modelUsed?: string;
+        usage?: Record<string, number>;
+        errorMessage?: string;
+      };
+      recordAiUsageFromResponse(data);
+
+      if (!data.ok || !data.pack || data.pack.cards.length === 0) {
+        setAiGenError(data.errorMessage || 'Could not generate formula & trap cards right now.');
+        return;
+      }
+
+      const imported = onImportVaultPack(data.pack);
+      setAiGenModalOpen(false);
+      setAiGenFocus('');
+      setSubjectFilter(aiGenSubject);
+      showToast(
+        `Generated & saved ${imported.addedCards} ${SUBJECT_MAP[aiGenSubject]?.code ?? aiGenSubject.toUpperCase()} cards via ${data.modelUsed || 'SubQ Savant'}.`
+      );
+    } catch {
+      setAiGenError('Network error while generating cards.');
+    } finally {
+      setAiGenLoading(false);
+    }
+  };
+
   const toggleRevealCard = (cardId: string) => {
     setRevealedIds((prev) => ({ ...prev, [cardId]: !prev[cardId] }));
   };
@@ -494,6 +545,20 @@ export const TipsVaultView: React.FC<TipsVaultViewProps> = ({
             data-no-swipe="true"
             className="flex flex-nowrap items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 shrink-0"
           >
+            <button
+              type="button"
+              data-testid="vault-generate-cards-btn"
+              onClick={() => {
+                setAiGenError('');
+                if (subjectFilter !== 'all') setAiGenSubject(subjectFilter);
+                setAiGenModalOpen(true);
+              }}
+              className="shrink-0 whitespace-nowrap h-10 px-4 rounded-full border border-[#EED89A] dark:border-[#5C441B] bg-[#FDF6E3] dark:bg-[#2C2215] hover:bg-[#F7EAC2] text-[#8B6209] dark:text-[#E0A92E] text-xs font-semibold inline-flex items-center gap-1.5 shadow-warm press-tactile"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Generate Cards
+            </button>
+
             <button
               type="button"
               data-testid="vault-open-bulk-import"
@@ -1567,6 +1632,132 @@ export const TipsVaultView: React.FC<TipsVaultViewProps> = ({
                   className="h-10 px-5 rounded-full bg-[#6E261A] hover:bg-[#571C13] dark:bg-[#9E3E2E] text-white text-xs font-semibold press-tactile"
                 >
                   Save Card
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* SUBQ SAVANT AI CARD PACK GENERATOR MODAL */}
+      {aiGenModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1613]/55 backdrop-blur-xs p-3 sm:p-4"
+          onClick={() => !aiGenLoading && setAiGenModalOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Generate Formula & Trap Cards with SubQ Savant"
+            data-testid="vault-ai-generator-modal"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-[28px] squircle border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] shadow-warm-lg overflow-hidden"
+          >
+            <div className="flex items-center justify-between gap-3 px-6 py-4 border-b border-[#E8E0D5] dark:border-[#2E2520] bg-[#FAF8F4] dark:bg-[#241D19]">
+              <div className="flex items-center gap-2.5">
+                <div className="h-9 w-9 rounded-full bg-[#6E261A] dark:bg-[#9E3E2E] text-white flex items-center justify-center shrink-0">
+                  <Sparkles className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="font-display text-base font-bold text-[#1C1613] dark:text-[#F5F0E8]">
+                    Generate Formula &amp; Trap Pack
+                  </h2>
+                  <p className="text-[11px] text-[#61554D] dark:text-[#A99B8E]">
+                    Powered by SubQ Savant · Auto-categorized &amp; saved permanently to Vault
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={aiGenLoading}
+                onClick={() => setAiGenModalOpen(false)}
+                aria-label="Close card generator"
+                className="p-1.5 rounded-full text-[#61554D] hover:text-[#1C1613] dark:hover:text-[#F5F0E8]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleGenerateAiVaultPack(e)} className="p-6 space-y-4">
+              <div>
+                <label className="block text-[11px] font-semibold text-[#61554D] dark:text-[#A99B8E] mb-1.5">
+                  GATE CSE 2027 Subject (12 Official Sections)
+                </label>
+                <select
+                  value={aiGenSubject}
+                  onChange={(e) => setAiGenSubject(e.target.value as GateSubject)}
+                  className="w-full h-10 px-4 rounded-full border border-[#E8E0D5] dark:border-[#352B25] bg-[#FAF8F4] dark:bg-[#241D19] text-xs font-medium text-[#1C1613] dark:text-[#F5F0E8]"
+                >
+                  {GATE_2027_SYLLABUS.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.code} — {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-[#61554D] dark:text-[#A99B8E] mb-1.5">
+                  Card Pack Size
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {([5, 10, 20] as const).map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => setAiGenCount(cnt)}
+                      className={`h-10 rounded-full text-xs font-bold border press-tactile ${
+                        aiGenCount === cnt
+                          ? 'bg-[#6E261A] dark:bg-[#9E3E2E] border-[#6E261A] text-white'
+                          : 'bg-[#FAF8F4] dark:bg-[#241D19] border-[#E8E0D5] dark:border-[#352B25] text-[#61554D] dark:text-[#A99B8E]'
+                      }`}
+                    >
+                      {cnt} Cards
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-[#61554D] dark:text-[#A99B8E] mb-1.5">
+                  Optional Focus Area / Subtopic
+                </label>
+                <input
+                  type="text"
+                  value={aiGenFocus}
+                  onChange={(e) => setAiGenFocus(e.target.value)}
+                  placeholder="e.g., Page replacement anomalies, TCP congestion, B+ trees, LR(1) conflicts"
+                  className="w-full h-10 px-4 rounded-full border border-[#E8E0D5] dark:border-[#352B25] bg-[#FAF8F4] dark:bg-[#241D19] text-xs text-[#1C1613] dark:text-[#F5F0E8]"
+                />
+              </div>
+
+              {aiGenError && (
+                <div className="rounded-[18px] border border-[#EBC7C3] dark:border-[#5E2823] bg-[#FBEAE8] dark:bg-[#3A1E1B] px-3.5 py-2.5 text-xs text-[#B83227] dark:text-[#F08A80] flex items-start gap-2">
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{aiGenError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={aiGenLoading}
+                  onClick={() => setAiGenModalOpen(false)}
+                  className="h-10 px-4 rounded-full border border-[#E8E0D5] dark:border-[#352B25] text-xs font-semibold text-[#61554D] dark:text-[#A99B8E]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={aiGenLoading}
+                  data-testid="vault-ai-generator-submit"
+                  className="inline-flex items-center gap-1.5 h-10 px-5 rounded-full bg-[#6E261A] hover:bg-[#571C13] dark:bg-[#9E3E2E] text-white text-xs font-semibold press-tactile disabled:opacity-60"
+                >
+                  {aiGenLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  {aiGenLoading ? `Generating ${aiGenCount} Cards...` : `Generate ${aiGenCount} Cards`}
                 </button>
               </div>
             </form>

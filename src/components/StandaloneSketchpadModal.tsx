@@ -12,15 +12,22 @@ import {
   Trash2,
   Undo2,
   X,
+  Sparkles,
+  Loader2,
+  CheckCircle2,
+  AlertTriangle,
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import type {
   AccentThemeId,
+  AiReasoningEffort,
   RoughWorkPaperStyle,
   RoughWorkSheet,
   StandaloneRoughWorkState,
 } from '../types';
 import { getActiveThemePalette } from '../utils/themeEngine';
+import { recordAiUsageFromResponse } from '../utils/aiUsageTracker';
+import { MathText } from './MathText';
 
 interface StandaloneSketchpadModalProps {
   isOpen: boolean;
@@ -29,6 +36,7 @@ interface StandaloneSketchpadModalProps {
   onSaveRoughWork: (next: StandaloneRoughWorkState) => void;
   accentTheme: AccentThemeId;
   isDark: boolean;
+  reasoningEffort?: AiReasoningEffort;
 }
 
 type DrawTool = 'pen' | 'highlighter' | 'eraser';
@@ -81,6 +89,7 @@ export const StandaloneSketchpadModal: React.FC<StandaloneSketchpadModalProps> =
   onSaveRoughWork,
   accentTheme,
   isDark,
+  reasoningEffort = 'low',
 }) => {
   const palette = useMemo(
     () => getActiveThemePalette(accentTheme, isDark),
@@ -117,6 +126,22 @@ export const StandaloneSketchpadModal: React.FC<StandaloneSketchpadModalProps> =
   const [paperStyle, setPaperStyle] = useState<RoughWorkPaperStyle>(activeSheet.paperStyle || 'dot');
   const [exportMessage, setExportMessage] = useState<string>('');
   const [historyVersion, setHistoryVersion] = useState(0);
+
+  // SubQ Savant Vision Check / Solve state
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [aiMode, setAiMode] = useState<'check_work' | 'solve_image'>('check_work');
+  const [aiContextText, setAiContextText] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState('');
+  const [aiResult, setAiResult] = useState<{
+    verdict: string;
+    detectedProblem: string;
+    mistakesFound: string[];
+    correctedStepsMarkdown: string;
+    finalAnswer: string;
+    gateTip: string;
+    modelUsed?: string;
+  } | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -554,6 +579,87 @@ export const StandaloneSketchpadModal: React.FC<StandaloneSketchpadModalProps> =
     setTimeout(() => setExportMessage(''), 2600);
   };
 
+  const handleCheckSketchWithAi = async (modeOverride?: 'check_work' | 'solve_image') => {
+    const modeToUse = modeOverride ?? aiMode;
+    setAiPanelOpen(true);
+    setAiLoading(true);
+    setAiError('');
+    try {
+      const latestUrl = persistActiveCanvas();
+      // Composite onto light warm paper so dark-mode white ink or light ink is crystal clear
+      const off = document.createElement('canvas');
+      off.width = 1100;
+      off.height = 700;
+      const ctx = off.getContext('2d');
+      let imageDataUri = '';
+      if (ctx) {
+        ctx.fillStyle = isDark ? '#181412' : '#FCFBF8';
+        ctx.fillRect(0, 0, off.width, off.height);
+        if (latestUrl) {
+          await new Promise<void>((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+              ctx.drawImage(img, 0, 0, off.width, off.height);
+              resolve();
+            };
+            img.onerror = () => resolve();
+            img.src = latestUrl;
+          });
+        }
+        imageDataUri = off.toDataURL('image/jpeg', 0.85);
+      } else if (canvasRef.current) {
+        imageDataUri = canvasRef.current.toDataURL('image/jpeg', 0.85);
+      }
+
+      if (!imageDataUri) {
+        setAiError('Could not capture canvas snapshot.');
+        return;
+      }
+
+      const resp = await fetch('/api/ai/check-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageDataUri,
+          mode: modeToUse,
+          contextText: aiContextText.trim() || undefined,
+          reasoningEffort,
+        }),
+      });
+      const data = (await resp.json()) as {
+        ok: boolean;
+        verdict?: string;
+        detectedProblem?: string;
+        mistakesFound?: string[];
+        correctedStepsMarkdown?: string;
+        finalAnswer?: string;
+        gateTip?: string;
+        modelUsed?: string;
+        usage?: Record<string, number>;
+        errorMessage?: string;
+      };
+      recordAiUsageFromResponse(data);
+
+      if (!data.ok) {
+        setAiError(data.errorMessage || 'AI vision check failed.');
+        return;
+      }
+      setAiResult({
+        verdict: data.verdict || 'solved',
+        detectedProblem: data.detectedProblem || '',
+        mistakesFound: Array.isArray(data.mistakesFound) ? data.mistakesFound : [],
+        correctedStepsMarkdown: data.correctedStepsMarkdown || '',
+        finalAnswer: data.finalAnswer || '',
+        gateTip: data.gateTip || '',
+        modelUsed: data.modelUsed,
+      });
+    } catch {
+      setAiError('Network error while checking rough work.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
   if (!isOpen) return null;
 
   const canUndo = historyVersion >= 0 && historyIdxRef.current > 0;
@@ -610,6 +716,18 @@ export const StandaloneSketchpadModal: React.FC<StandaloneSketchpadModalProps> =
                 {exportMessage}
               </span>
             )}
+            <button
+              type="button"
+              data-testid="sketchpad-check-work-btn"
+              onClick={() => void handleCheckSketchWithAi()}
+              disabled={aiLoading}
+              className="press-tactile inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border border-[#EED89A] dark:border-[#5C441B] bg-[#FDF6E3] dark:bg-[#2C2215] text-[#8B6209] dark:text-[#E0A92E] hover:bg-[#F7EAC2] disabled:opacity-60"
+              title="Check rough work or solve handwritten problem with SubQ Savant"
+            >
+              {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+              <span className="hidden md:inline">Check My Work / Solve Image</span>
+              <span className="md:hidden">AI Check</span>
+            </button>
             <button
               type="button"
               onClick={handleDownloadPng}
@@ -838,12 +956,12 @@ export const StandaloneSketchpadModal: React.FC<StandaloneSketchpadModalProps> =
           </div>
         </div>
 
-        {/* Drawing Canvas Stage */}
-        <div className="flex-1 min-h-0 p-3 sm:p-4 bg-[#FAF8F4] dark:bg-[#130F0D]">
+        {/* Drawing Canvas Stage + Optional AI Vision Inspector Drawer */}
+        <div className="flex-1 min-h-0 p-3 sm:p-4 bg-[#FAF8F4] dark:bg-[#130F0D] flex flex-col lg:flex-row gap-3 overflow-hidden">
           <div
             ref={containerRef}
             style={paperPatternStyle}
-            className="squircle relative w-full h-full rounded-[22px] border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FCFBF8] dark:bg-[#181412] overflow-hidden shadow-inner"
+            className="squircle relative flex-1 min-h-[240px] rounded-[22px] border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FCFBF8] dark:bg-[#181412] overflow-hidden shadow-inner"
           >
             <canvas
               ref={canvasRef}
@@ -855,6 +973,144 @@ export const StandaloneSketchpadModal: React.FC<StandaloneSketchpadModalProps> =
               className="w-full h-full block touch-none cursor-crosshair"
             />
           </div>
+
+          {aiPanelOpen && (
+            <aside
+              data-testid="standalone-sketchpad-ai-panel"
+              className="w-full lg:w-[360px] max-h-[45%] lg:max-h-full rounded-[22px] squircle border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] flex flex-col overflow-hidden shrink-0 shadow-warm"
+            >
+              <div className="px-4 py-3 border-b border-[#E8E0D5] dark:border-[#2E2520] bg-[#FAF8F4] dark:bg-[#241D19] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[#6E261A] dark:text-[#E0A92E]">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  SubQ Savant Vision Check
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAiPanelOpen(false)}
+                  aria-label="Close AI review panel"
+                  className="p-1 rounded-full text-[#61554D] hover:text-[#1C1613] dark:text-[#A99B8E]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className="p-3.5 space-y-3 overflow-y-auto flex-1 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setAiMode('check_work')}
+                    className={`flex-1 py-1.5 px-2.5 rounded-full text-[11px] font-semibold transition-colors ${
+                      aiMode === 'check_work'
+                        ? 'bg-[#6E261A] dark:bg-[#9E3E2E] text-white'
+                        : 'bg-[#FAF8F4] dark:bg-[#241D19] text-[#61554D] dark:text-[#A99B8E] border border-[#E8E0D5] dark:border-[#2E2520]'
+                    }`}
+                  >
+                    Check My Work
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAiMode('solve_image')}
+                    className={`flex-1 py-1.5 px-2.5 rounded-full text-[11px] font-semibold transition-colors ${
+                      aiMode === 'solve_image'
+                        ? 'bg-[#6E261A] dark:bg-[#9E3E2E] text-white'
+                        : 'bg-[#FAF8F4] dark:bg-[#241D19] text-[#61554D] dark:text-[#A99B8E] border border-[#E8E0D5] dark:border-[#2E2520]'
+                    }`}
+                  >
+                    Solve Problem
+                  </button>
+                </div>
+
+                <input
+                  type="text"
+                  value={aiContextText}
+                  onChange={(e) => setAiContextText(e.target.value)}
+                  placeholder="Optional topic/hint (e.g., 'Recurrence T(n)=2T(n/2)+n')"
+                  className="w-full h-9 px-3 rounded-full border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FAF8F4] dark:bg-[#130F0D] text-xs text-[#1C1613] dark:text-[#F5F0E8]"
+                />
+
+                <button
+                  type="button"
+                  disabled={aiLoading}
+                  onClick={() => void handleCheckSketchWithAi()}
+                  className="w-full h-9 rounded-full bg-[#6E261A] hover:bg-[#571C13] dark:bg-[#9E3E2E] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                >
+                  {aiLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                  {aiLoading ? 'Inspecting Sheet...' : 'Re-run AI Analysis'}
+                </button>
+
+                {aiError && (
+                  <div className="rounded-[16px] border border-[#EBC7C3] dark:border-[#5E2823] bg-[#FBEAE8] dark:bg-[#3A1E1B] p-3 text-[#B83227] dark:text-[#F08A80] flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{aiError}</span>
+                  </div>
+                )}
+
+                {aiResult && (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wide bg-[#EBF5EE] dark:bg-[#152B1D] text-[#2E5E3E] dark:text-[#7BB88F] border border-[#B9D6C2] dark:border-[#254A33]">
+                        <CheckCircle2 className="h-3 w-3" />
+                        {aiResult.verdict.replace('_', ' ')}
+                      </span>
+                      {aiResult.modelUsed && (
+                        <span className="font-mono text-[10px] text-[#8C7E75]">
+                          {aiResult.modelUsed}
+                        </span>
+                      )}
+                    </div>
+
+                    {aiResult.detectedProblem && (
+                      <div className="rounded-[14px] bg-[#FAF8F4] dark:bg-[#241D19] p-2.5 border border-[#E8E0D5] dark:border-[#2E2520]">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-[#8C7E75] mb-1">
+                          Detected Problem
+                        </div>
+                        <MathText text={aiResult.detectedProblem} />
+                      </div>
+                    )}
+
+                    {aiResult.mistakesFound.length > 0 && (
+                      <div className="rounded-[14px] bg-[#FBEAE8]/70 dark:bg-[#3A1E1B]/50 p-2.5 border border-[#EBC7C3] dark:border-[#5E2823] space-y-1">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-[#B83227] dark:text-[#F08A80]">
+                          Mistakes Found
+                        </div>
+                        <ul className="list-disc pl-4 space-y-1 text-[#1C1613] dark:text-[#F5F0E8]">
+                          {aiResult.mistakesFound.map((m, idx) => (
+                            <li key={idx}>
+                              <MathText text={m} inline />
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {aiResult.correctedStepsMarkdown && (
+                      <div className="rounded-[14px] bg-[#FAF8F4] dark:bg-[#241D19] p-2.5 border border-[#E8E0D5] dark:border-[#2E2520] space-y-1">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-[#6E261A] dark:text-[#E0A92E]">
+                          Step-by-Step Solution
+                        </div>
+                        <MathText text={aiResult.correctedStepsMarkdown} />
+                      </div>
+                    )}
+
+                    {aiResult.finalAnswer && (
+                      <div className="rounded-[14px] bg-[#FDF6E3] dark:bg-[#2C2215] p-2.5 border border-[#EED89A] dark:border-[#5C441B]">
+                        <span className="font-bold text-[#8B6209] dark:text-[#E0A92E]">
+                          Final Answer:{' '}
+                        </span>
+                        <MathText text={aiResult.finalAnswer} inline />
+                      </div>
+                    )}
+
+                    {aiResult.gateTip && (
+                      <div className="text-[11px] text-[#61554D] dark:text-[#A99B8E] italic">
+                        <MathText text={aiResult.gateTip} inline />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </aside>
+          )}
         </div>
 
         {/* Subtle Footer Status */}

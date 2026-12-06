@@ -12,6 +12,7 @@ import {
   Plus,
   Layers,
 } from 'lucide-react';
+import { CsLabAiExplainCard } from './CsLabAiExplainCard';
 import {
   GATE_CIRCUIT_PRESETS,
   getComponentSpec,
@@ -1825,6 +1826,20 @@ export const DigitalLogicStudioPanel: React.FC = () => {
           </div>
         </div>
       )}
+
+      <CsLabAiExplainCard
+        tool="digital_logic"
+        title="Explain Circuit, K-Map EPIs & Sequential Logic"
+        buttonLabel="Explain Output / Complexity"
+        getPayload={() => ({
+          activeMode: mode,
+          activePresetId,
+          nodeCount: nodes.length,
+          wireCount: wires.length,
+          booleanExpression: boolExprInput,
+          truthTableRows: truthTable.rows.length,
+        })}
+      />
     </div>
   );
 };

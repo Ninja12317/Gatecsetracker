@@ -33,14 +33,19 @@ import {
 } from 'lucide-react';
 import type {
   AccentThemeId,
+  AiReasoningEffort,
+  MistakeEntry,
   MockSubjectId,
   MockTestEntry,
   MockTestType,
+  Question,
   SubtopicProgress,
 } from '../types';
 import { GATE_2027_SYLLABUS, SUBJECT_MAP } from '../data/syllabus';
 import { toLocalIsoDate } from '../utils/gateMath';
 import { getActiveThemePalette } from '../utils/themeEngine';
+import { recordAiUsageFromResponse } from '../utils/aiUsageTracker';
+import { MathText } from './MathText';
 import {
   SAMPLE_GO_CLASSES_PASTE,
   computeMockDiagnostics,
@@ -52,6 +57,9 @@ import {
 interface MockAnalyticsViewProps {
   mocks: MockTestEntry[];
   progress: Record<string, SubtopicProgress>;
+  mistakes?: Record<string, MistakeEntry>;
+  allQuestions?: Question[];
+  reasoningEffort?: AiReasoningEffort;
   theme: 'light' | 'dark';
   accentTheme?: AccentThemeId;
   onAddMock: (mock: Omit<MockTestEntry, 'id'>) => void;
@@ -101,6 +109,9 @@ function parseOptionalInput(val: string): number | undefined {
 export const MockAnalyticsView: React.FC<MockAnalyticsViewProps> = ({
   mocks,
   progress,
+  mistakes = {},
+  allQuestions = [],
+  reasoningEffort = 'high',
   theme,
   accentTheme = 'brown',
   onAddMock,
@@ -125,6 +136,29 @@ export const MockAnalyticsView: React.FC<MockAnalyticsViewProps> = ({
   const [formError, setFormError] = useState('');
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
+
+  // SubQ Savant Deep 7-Day Score Recovery Audit state
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState('');
+  const [auditResult, setAuditResult] = useState<{
+    executiveSummary: string;
+    projectedScoreGain: string;
+    topNegativeMarkingTraps: string[];
+    weakSubjectPriority: Array<{
+      subjectId: string;
+      severity: string;
+      diagnosis: string;
+      exactFix: string;
+    }>;
+    sevenDayPlan: Array<{
+      day: number;
+      theme: string;
+      focusSubjects: string[];
+      tasks: string[];
+      targetMinutes: number;
+    }>;
+    modelUsed?: string;
+  } | null>(null);
 
   // Live 8-Theme Recharts Palette (defaults to IIT Madras Heritage Brown & Gold)
   const isDark = theme === 'dark';
@@ -498,8 +532,278 @@ export const MockAnalyticsView: React.FC<MockAnalyticsViewProps> = ({
     setShowAdvancedSplit(false);
   };
 
+  const handleRunDeepWeaknessAudit = async () => {
+    if (auditLoading) return;
+    setAuditLoading(true);
+    setAuditError('');
+    try {
+      const qById = new Map(allQuestions.map((q) => [q.id, q]));
+      const mistakeSummaries = Object.values(mistakes)
+        .filter((m) => !m.resolved)
+        .slice(0, 120)
+        .map((m) => {
+          const q = qById.get(m.questionId);
+          return {
+            questionId: m.questionId,
+            subjectId: q?.subjectId ?? 'unknown',
+            subtopic: q?.subtopic ?? '',
+            errorTag: m.errorTag,
+            attemptsWrong: m.wrongCount,
+            personalNote: (m.userNote || '').slice(0, 160),
+            promptSnippet: q ? q.prompt.replace(/<[^>]+>/g, ' ').slice(0, 140) : '',
+          };
+        });
+
+      const syllabusProgress = GATE_2027_SYLLABUS.map((subj) => {
+        let mastered = 0;
+        let pyqsDone = 0;
+        let conceptDone = 0;
+        let notStarted = 0;
+        for (const sub of subj.subtopics) {
+          const st = progress[sub.id]?.status ?? 'not_started';
+          if (st === 'mastered') mastered++;
+          else if (st === 'pyqs_done') pyqsDone++;
+          else if (st === 'concept_done') conceptDone++;
+          else notStarted++;
+        }
+        return {
+          subjectId: subj.id,
+          name: subj.name,
+          weightage: subj.weightage,
+          totalSubtopics: subj.subtopics.length,
+          mastered,
+          pyqsDone,
+          conceptDone,
+          notStarted,
+        };
+      });
+
+      const mockSummaries = mocks.slice(0, 40).map((m) => ({
+        name: m.name,
+        source: m.source,
+        date: m.date,
+        type: m.type,
+        subjectId: m.subjectId,
+        score: m.score,
+        maxScore: m.maxScore,
+        normalizedPct: getNormalizedMockPct(m),
+        accuracy: m.accuracy,
+        wrong: m.wrong,
+        penaltyMarks: m.penaltyMarks,
+        unattempted: m.unattempted,
+      }));
+
+      const resp = await fetch('/api/ai/analyze-weakness', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mistakes: mistakeSummaries,
+          mocks: mockSummaries,
+          syllabusProgress,
+          reasoningEffort,
+        }),
+      });
+      const data = (await resp.json()) as {
+        ok: boolean;
+        executiveSummary?: string;
+        projectedScoreGain?: string;
+        topNegativeMarkingTraps?: string[];
+        weakSubjectPriority?: Array<{
+          subjectId: string;
+          severity: string;
+          diagnosis: string;
+          exactFix: string;
+        }>;
+        sevenDayPlan?: Array<{
+          day: number;
+          theme: string;
+          focusSubjects: string[];
+          tasks: string[];
+          targetMinutes: number;
+        }>;
+        modelUsed?: string;
+        usage?: Record<string, number>;
+        errorMessage?: string;
+      };
+      recordAiUsageFromResponse(data);
+
+      if (!data.ok) {
+        setAuditError(data.errorMessage || 'Could not generate 7-Day Recovery Plan right now.');
+        return;
+      }
+
+      setAuditResult({
+        executiveSummary: data.executiveSummary || '',
+        projectedScoreGain: data.projectedScoreGain || '',
+        topNegativeMarkingTraps: Array.isArray(data.topNegativeMarkingTraps)
+          ? data.topNegativeMarkingTraps
+          : [],
+        weakSubjectPriority: Array.isArray(data.weakSubjectPriority)
+          ? data.weakSubjectPriority
+          : [],
+        sevenDayPlan: Array.isArray(data.sevenDayPlan) ? data.sevenDayPlan : [],
+        modelUsed: data.modelUsed,
+      });
+    } catch {
+      setAuditError('Network error while running deep weakness audit.');
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
+      {/* 0. SUBQ SAVANT 7-DAY SCORE RECOVERY PLAN (DEEP AUDIT) */}
+      <section
+        data-testid="mocks-deep-audit-card"
+        className="rounded-[28px] squircle border border-[#EED89A] dark:border-[#5C441B] bg-gradient-to-br from-[#FDF6E3]/70 via-[#FFFFFF] to-[#FAF8F4] dark:from-[#261E14] dark:via-[#1C1714] dark:to-[#181310] p-5 sm:p-6 shadow-warm space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="h-11 w-11 rounded-[16px] bg-[#C89216] dark:bg-[#B58210] text-white flex items-center justify-center shrink-0 shadow-sm">
+              <Sparkles className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-display text-lg font-bold tracking-tight text-[#1C1613] dark:text-[#F5F0E8]">
+                  7-Day Score Recovery Plan (Deep Audit)
+                </h2>
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#FFFFFF] dark:bg-[#241D19] border border-[#EED89A] dark:border-[#5C441B] px-2.5 py-0.5 text-[10px] font-bold text-[#8B6209] dark:text-[#E0A92E]">
+                  SubQ Savant · 1M Context
+                </span>
+              </div>
+              <p className="text-xs text-[#61554D] dark:text-[#A99B8E] mt-0.5">
+                Analyzes all {mocks.length} logged mocks, {Object.values(mistakes).filter((m) => !m.resolved).length} open mistakes, and all 12 GATE CSE 2027 syllabus sections in a single pass.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={auditLoading}
+            data-testid="run-deep-audit-btn"
+            onClick={() => void handleRunDeepWeaknessAudit()}
+            className="shrink-0 inline-flex items-center justify-center gap-2 h-10 px-5 rounded-full bg-[#6E261A] hover:bg-[#571C13] dark:bg-[#9E3E2E] dark:hover:bg-[#B24735] text-white text-xs font-semibold press-tactile shadow-sm disabled:opacity-60 whitespace-nowrap"
+          >
+            {auditLoading ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Sparkles className="h-4 w-4" />
+            )}
+            {auditLoading ? 'Auditing Prep Data...' : 'Run Deep 7-Day Recovery Audit'}
+          </button>
+        </div>
+
+        {auditError && (
+          <div className="rounded-[18px] border border-[#EBC7C3] dark:border-[#5E2823] bg-[#FBEAE8] dark:bg-[#3A1E1B] px-4 py-3 text-xs text-[#B83227] dark:text-[#F08A80] flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            <span>{auditError}</span>
+          </div>
+        )}
+
+        {auditResult && (
+          <div className="space-y-4 pt-1">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="md:col-span-2 rounded-[20px] border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] p-4 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#6E261A] dark:text-[#E0A92E]">
+                    Executive Diagnosis
+                  </span>
+                  {auditResult.modelUsed && (
+                    <span className="font-mono text-[10px] text-[#8C7E75]">
+                      {auditResult.modelUsed}
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs sm:text-sm text-[#1C1613] dark:text-[#F5F0E8] leading-relaxed">
+                  <MathText text={auditResult.executiveSummary} />
+                </div>
+              </div>
+
+              <div className="rounded-[20px] border border-[#C5DEC9] dark:border-[#2C4E38] bg-[#EBF4EE]/80 dark:bg-[#17281E]/70 p-4 flex flex-col justify-center">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-[#2E5E3E] dark:text-[#7BB88F]">
+                  Projected 7-Day Score Gain
+                </span>
+                <p className="mt-1 font-display text-lg font-bold text-[#2E5E3E] dark:text-[#86C499]">
+                  {auditResult.projectedScoreGain || '+6 to +10 Marks'}
+                </p>
+              </div>
+            </div>
+
+            {auditResult.topNegativeMarkingTraps.length > 0 && (
+              <div className="rounded-[20px] border border-[#EBC7C3] dark:border-[#5E2823] bg-[#FBEAE8]/60 dark:bg-[#3A1E1B]/45 p-4 space-y-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[#B83227] dark:text-[#F08A80]">
+                  Top Negative-Marking Traps to Stop Immediately
+                </h3>
+                <ul className="list-disc pl-5 space-y-1 text-xs text-[#1C1613] dark:text-[#F5F0E8]">
+                  {auditResult.topNegativeMarkingTraps.map((trap, i) => (
+                    <li key={i}>
+                      <MathText text={trap} inline />
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {auditResult.weakSubjectPriority.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {auditResult.weakSubjectPriority.map((item, i) => (
+                  <div
+                    key={i}
+                    className="rounded-[20px] border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] p-3.5 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-display text-xs font-bold text-[#1C1613] dark:text-[#F5F0E8]">
+                        {SUBJECT_MAP[item.subjectId as keyof typeof SUBJECT_MAP]?.name || item.subjectId.toUpperCase()}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-[#FDF6E3] dark:bg-[#2C2215] text-[#8B6209] dark:text-[#E0A92E]">
+                        {item.severity}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#61554D] dark:text-[#A99B8E] leading-relaxed">
+                      <MathText text={item.diagnosis} inline />
+                    </p>
+                    <p className="text-[11px] font-medium text-[#2E5E3E] dark:text-[#7BB88F]">
+                      Fix: <MathText text={item.exactFix} inline />
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {auditResult.sevenDayPlan.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+                {auditResult.sevenDayPlan.map((d) => (
+                  <div
+                    key={d.day}
+                    className="rounded-[20px] border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] p-3.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#6E261A] dark:bg-[#9E3E2E] text-white text-[10px] font-bold">
+                        Day {d.day}
+                      </span>
+                      <span className="font-mono text-[10px] text-[#8C7E75]">
+                        {d.targetMinutes}m
+                      </span>
+                    </div>
+                    <h4 className="font-display text-xs font-bold text-[#1C1613] dark:text-[#F5F0E8]">
+                      {d.theme}
+                    </h4>
+                    <ul className="list-disc pl-4 space-y-1 text-[11px] text-[#61554D] dark:text-[#D8CBB8]">
+                      {d.tasks.map((t, idx) => (
+                        <li key={idx}>
+                          <MathText text={t} inline />
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* 1. SMART PASTE AUTO-LOGGER CARD */}
       <section
         ref={loggerSectionRef}

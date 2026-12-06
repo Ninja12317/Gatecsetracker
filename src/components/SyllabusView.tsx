@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   X,
   Check,
+  Sparkles,
 } from 'lucide-react';
 import type { SubjectId, Subtopic, SubtopicProgress, TopicStatus } from '../types';
 import { GATE_2027_SYLLABUS, SUBJECT_MAP } from '../data/syllabus';
@@ -20,6 +21,7 @@ interface SyllabusViewProps {
   onSetConfidence?: (subtopicId: string, confidence: number) => void;
   onMarkRevised: (subtopicId: string) => void;
   onSaveNotes: (subtopicId: string, notes: string) => void;
+  onOpenExtraGenerator?: (subjectId: SubjectId) => void;
 }
 
 type SyllabusFilter = 'all' | 'high_roi_weak' | 'needs_revision' | 'incomplete';
@@ -64,6 +66,7 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
   onCycleStatus,
   onMarkRevised,
   onSaveNotes,
+  onOpenExtraGenerator,
 }) => {
   const [filter, setFilter] = useState<SyllabusFilter>('all');
   const [search, setSearch] = useState('');
@@ -282,6 +285,21 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
                   <span className="font-mono text-[11px] tabular-nums text-[#61554D] dark:text-[#A99B8E]">
                     {completedCount}/{subject.subtopics.length} done
                   </span>
+
+                  {onOpenExtraGenerator && (
+                    <button
+                      type="button"
+                      data-testid={`syllabus-generate-extra-${subject.id}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenExtraGenerator(subject.id);
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1 rounded-full border border-[#EED89A] dark:border-[#5C441B] bg-[#FDF6E3] dark:bg-[#2C2215] hover:bg-[#F7EAC2] text-[11px] font-semibold text-[#8B6209] dark:text-[#E0A92E] press-tactile whitespace-nowrap"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      Generate Extra Qs
+                    </button>
+                  )}
 
                   <div className="flex items-center gap-2.5 min-w-[120px]">
                     <div className="h-1.5 flex-1 rounded-full bg-[#E8E0D5] dark:bg-[#352A24] overflow-hidden">

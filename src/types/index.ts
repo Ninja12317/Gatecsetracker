@@ -129,6 +129,7 @@ export interface Question {
   wrongOptionAnalysis: string;
   verifiedByName?: string;
   verifiedAtMs?: number;
+  verifiedByAi?: boolean;
   fingerprint?: string;
   isCustom?: boolean;
 }
@@ -339,6 +340,35 @@ export type AccentThemeId =
 export type UiScaleMode = 'compact' | 'default' | 'comfortable';
 export type ContentWidthMode = 'focused' | 'wide';
 
+export type AiReasoningEffort = 'low' | 'high';
+
+export interface AiUsageDelta {
+  promptTokens?: number;
+  cachedTokens?: number;
+  uncachedPromptTokens?: number;
+  imageInputTokens?: number;
+  completionTokens?: number;
+  reasoningTokens?: number;
+  totalTokens?: number;
+  estimatedCostUsd?: number;
+}
+
+export interface AiUsageSnapshot {
+  totalRequests: number;
+  promptTokens: number;
+  cachedTokens: number;
+  uncachedPromptTokens: number;
+  imageInputTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  budgetUsd: number;
+  lastEngine: string;
+  lastModel: string;
+  updatedAtMs: number;
+}
+
 export interface ExamSettings {
   targetDateIso: string; // Default: "2027-02-06T09:30:00+05:30"
   shift: 'Forenoon (09:30 IST)' | 'Afternoon (14:30 IST)';
@@ -358,6 +388,7 @@ export interface ExamSettings {
   showLivePaceTimer: boolean;
   enableKeyboardShortcuts: boolean;
   enableMobileSwipeNav?: boolean;
+  aiReasoningEffort?: AiReasoningEffort;
 }
 
 export interface DailyTestRecord {

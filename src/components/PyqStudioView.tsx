@@ -58,6 +58,8 @@ import type { SubjectFetchResult, UrlIngestResult } from '../hooks/useWarRoomSto
 import { PyqTestBuilder, type SessionMode } from './PyqTestBuilder';
 import { PyqCbtSession, type ActiveCbtSession, type UserResponse } from './PyqCbtSession';
 import { RichQuestionContent } from './RichQuestionContent';
+import { ExtraQuestionsModal } from './ExtraQuestionsModal';
+import { recordAiUsageFromResponse } from '../utils/aiUsageTracker';
 
 export interface ConceptDrillContext {
   nonce: number;
@@ -129,6 +131,29 @@ interface PyqStudioViewProps {
     quotaExceeded?: boolean;
     message: string;
   }>;
+  onSolveBatchPending?: (
+    pendingQuestions: Question[],
+    options?: { autoSave?: boolean }
+  ) => Promise<{
+    ok: boolean;
+    solutions: Array<{
+      questionId: string;
+      questionType: 'MCQ' | 'MSQ' | 'NAT';
+      correctAnswer: string;
+      correctOption: string;
+      correctOptions: string[];
+      natAnswer: number;
+      natTolerance: number;
+      confidence: 'high' | 'medium' | 'low';
+      stepsMarkdown: string;
+      optionElimination: string;
+      shortcutTip: string;
+    }>;
+    modelUsed?: string;
+    message: string;
+  }>;
+  onSaveGeneratedQuestions?: (questions: Question[]) => Promise<number>;
+  extraGeneratorRequest?: { nonce: number; subjectId: SubjectId | 'weak_mix' } | null;
   onFetchSubjectPyqs: (subjectId: SubjectId) => Promise<SubjectFetchResult>;
   onIngestPublicUrl: (url: string) => Promise<UrlIngestResult>;
   onRecordAttempt: (
@@ -214,6 +239,9 @@ export const PyqStudioView: React.FC<PyqStudioViewProps> = ({
   onNotify,
   onSaveVerifiedAnswer,
   onVerifySinglePyq,
+  onSolveBatchPending,
+  onSaveGeneratedQuestions,
+  extraGeneratorRequest = null,
   onFetchSubjectPyqs,
   onIngestPublicUrl,
   onRecordAttempt,
@@ -249,6 +277,121 @@ export const PyqStudioView: React.FC<PyqStudioViewProps> = ({
   const [historyEditingKeyIds, setHistoryEditingKeyIds] = useState<Record<string, boolean>>({});
   const [historyVerifyingIds, setHistoryVerifyingIds] = useState<Record<string, boolean>>({});
   const [historyKeySaved, setHistoryKeySaved] = useState<Record<string, boolean>>({});
+  const [historyBatchSolvingId, setHistoryBatchSolvingId] = useState<string | null>(null);
+
+  // GATE 2027 Extra Questions Generator Modal state
+  const [extraModalOpen, setExtraModalOpen] = useState(false);
+  const [extraModalSubject, setExtraModalSubject] = useState<SubjectId | 'weak_mix'>('algo');
+
+  // PDF Mega-Slicer / Past Paper Importer state
+  const [pdfExtracting, setPdfExtracting] = useState(false);
+  const [pdfDefaultSubject, setPdfDefaultSubject] = useState<SubjectId>('algo');
+  const [pdfSummary, setPdfSummary] = useState('');
+  const [pdfExtractedQuestions, setPdfExtractedQuestions] = useState<Question[]>([]);
+  const [pdfFeedback, setPdfFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
+
+  useEffect(() => {
+    if (extraGeneratorRequest && extraGeneratorRequest.nonce > 0) {
+      setExtraModalSubject(extraGeneratorRequest.subjectId);
+      setExtraModalOpen(true);
+    }
+  }, [extraGeneratorRequest]);
+
+  const extraModalContext = useMemo(() => {
+    const qById = new Map(allQuestions.map((q) => [q.id, q]));
+    const subjectMistakeCounts = new Map<SubjectId, number>();
+    const subtopicSet = new Set<string>();
+
+    for (const entry of Object.values(state.mistakes)) {
+      if (entry.resolved) continue;
+      const q = qById.get(entry.questionId);
+      if (!q) continue;
+      subjectMistakeCounts.set(q.subjectId, (subjectMistakeCounts.get(q.subjectId) ?? 0) + 1);
+      if (q.subtopic) subtopicSet.add(q.subtopic);
+    }
+
+    const weakSubjects = [...subjectMistakeCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([sid]) => sid)
+      .slice(0, 4);
+
+    const existingFingerprints = allQuestions
+      .slice(-80)
+      .map((q) => `${q.subjectId}:${(q.subtopic || '').slice(0, 24)}:${q.prompt.replace(/<[^>]+>/g, '').slice(0, 60)}`);
+
+    return {
+      weakSubjects,
+      mistakeSubtopics: [...subtopicSet].slice(0, 12),
+      existingFingerprints,
+    };
+  }, [allQuestions, state.mistakes]);
+
+  const handlePdfFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setPdfFeedback({ type: 'err', msg: 'Please choose a valid .pdf file (under 12 MB).' });
+      return;
+    }
+    if (file.size > 12 * 1024 * 1024) {
+      setPdfFeedback({ type: 'err', msg: 'PDF exceeds 12 MB limit. Split or compress it first.' });
+      return;
+    }
+    setPdfExtracting(true);
+    setPdfFeedback(null);
+    setPdfExtractedQuestions([]);
+    setPdfSummary('');
+
+    try {
+      const dataUri = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read PDF file.'));
+        reader.readAsDataURL(file);
+      });
+
+      const resp = await fetch('/api/ai/extract-pdf', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename: file.name,
+          fileDataUri: dataUri,
+          defaultSubjectId: pdfDefaultSubject,
+          maxQuestions: 15,
+        }),
+      });
+      const data = (await resp.json()) as {
+        ok: boolean;
+        paperSummary?: string;
+        questions?: Question[];
+        errorMessage?: string;
+        usage?: Record<string, number>;
+        engine?: string;
+        modelUsed?: string;
+      };
+      recordAiUsageFromResponse(data);
+
+      if (!data.ok || !Array.isArray(data.questions) || data.questions.length === 0) {
+        setPdfFeedback({
+          type: 'err',
+          msg: data.errorMessage || 'No structured GATE questions could be extracted from that PDF.',
+        });
+        return;
+      }
+
+      setPdfSummary(data.paperSummary || `Extracted ${data.questions.length} questions from ${file.name}.`);
+      setPdfExtractedQuestions(data.questions);
+      setPdfFeedback({
+        type: 'ok',
+        msg: `Extracted ${data.questions.length} question(s) via ${data.modelUsed || 'SubQ Savant'}. Review & import below.`,
+      });
+    } catch {
+      setPdfFeedback({ type: 'err', msg: 'Network or file-read error while processing PDF.' });
+    } finally {
+      setPdfExtracting(false);
+    }
+  };
 
   // Notify parent App about active PYQ test session / sketchpad / sub-tab for Mobile Bottom Nav & Contextual Back
   useEffect(() => {
@@ -708,6 +851,7 @@ export const PyqStudioView: React.FC<PyqStudioViewProps> = ({
         onRecordTestHistory={onRecordTestHistory}
         onSaveVerifiedAnswer={onSaveVerifiedAnswer}
         onVerifySinglePyq={onVerifySinglePyq}
+        onSolveBatchPending={onSolveBatchPending}
         onToggleCalculator={onToggleCalculator}
         zenMode={zenMode}
         onToggleZenMode={onToggleZenMode}
@@ -938,6 +1082,10 @@ export const PyqStudioView: React.FC<PyqStudioViewProps> = ({
             onStartGaSprint={handleLaunchGaSprint}
             onRequestPdfExport={onRequestPdfExport}
             onNotify={onNotify}
+            onOpenExtraGenerator={(subj) => {
+              setExtraModalSubject(subj || 'algo');
+              setExtraModalOpen(true);
+            }}
           />
         </div>
       )}
@@ -1024,6 +1172,33 @@ export const PyqStudioView: React.FC<PyqStudioViewProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {entry.pendingKeyCount > 0 && onSolveBatchPending && (
+                          <button
+                            type="button"
+                            disabled={historyBatchSolvingId === entry.id}
+                            onClick={async () => {
+                              const pendingQs = entry.questionIds
+                                .map((qid) => questionById.get(qid))
+                                .filter((q): q is Question => q !== undefined && !hasVerifiedAnswerKey(q));
+                              if (pendingQs.length === 0) return;
+                              setHistoryBatchSolvingId(entry.id);
+                              const res = await onSolveBatchPending(pendingQs, { autoSave: true });
+                              setHistoryBatchSolvingId(null);
+                              onNotify?.(res.message);
+                            }}
+                            data-testid={`history-solve-batch-btn-${entry.id}`}
+                            className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full bg-[#241914] dark:bg-[#E0A92E] dark:text-[#1C1613] text-[#FAF5EB] text-xs font-semibold disabled:opacity-50 press-tactile"
+                          >
+                            {historyBatchSolvingId === entry.id ? (
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3.5 w-3.5 text-[#E0A92E] dark:text-[#1C1613]" />
+                            )}
+                            {historyBatchSolvingId === entry.id
+                              ? 'Solving…'
+                              : `Solve All ${entry.pendingKeyCount} Pending`}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
@@ -1286,6 +1461,18 @@ export const PyqStudioView: React.FC<PyqStudioViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setExtraModalSubject('weak_mix');
+                  setExtraModalOpen(true);
+                }}
+                data-testid="mistake-bucket-generate-extra-btn"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#241914] dark:bg-[#E0A92E] dark:text-[#1C1613] text-[#FAF5EB] text-xs font-semibold press-tactile"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[#E0A92E] dark:text-[#1C1613]" />
+                Generate Weak-Topic Drill
+              </button>
               <button
                 type="button"
                 disabled={mistakeEntries.length === 0}
@@ -1598,6 +1785,108 @@ export const PyqStudioView: React.FC<PyqStudioViewProps> = ({
             </div>
           </div>
 
+          {/* PDF Mega-Slicer / Past Paper Importer (SubQ Savant Native PDF File Support) */}
+          <div
+            data-testid="pdf-past-paper-importer"
+            className="rounded-[28px] squircle border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] p-5 shadow-warm space-y-3.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#1C1613] dark:text-[#F5F0E8]">
+                <Upload className="h-4 w-4 text-[#6E261A] dark:text-[#E0A92E]" />
+                <span>PDF Past Paper &amp; Notes Importer (SubQ Savant Mega-Slicer)</span>
+              </div>
+              <span className="px-2.5 py-0.5 rounded-full bg-[#FDF6E3] dark:bg-[#2C2215] border border-[#EED89A] dark:border-[#5C441B] text-[10px] font-mono font-semibold text-[#8B6209] dark:text-[#E0A92E]">
+                Inline PDF · Up to 12 MB
+              </span>
+            </div>
+            <p className="text-xs text-[#61554D] dark:text-[#A99B8E] leading-relaxed">
+              Upload any GATE CSE past paper, coaching DPP, or handwritten notes PDF. SubQ Savant extracts structured MCQ, MSQ, and NAT questions with verified keys and KaTeX proofs straight into your playable bank.
+            </p>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <select
+                aria-label="Fallback subject for PDF import"
+                value={pdfDefaultSubject}
+                onChange={(e) => setPdfDefaultSubject(e.target.value as SubjectId)}
+                className="h-10 rounded-full border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FAF8F4] dark:bg-[#130F0D] px-4 text-xs font-medium text-[#1C1613] dark:text-[#F5F0E8]"
+              >
+                {GATE_2027_SYLLABUS.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    Default: {s.code} — {s.name}
+                  </option>
+                ))}
+              </select>
+              <label className="inline-flex items-center justify-center gap-2 h-10 px-5 rounded-full bg-[#6E261A] hover:bg-[#571C13] dark:bg-[#9E3E2E] text-white text-xs font-semibold cursor-pointer press-tactile">
+                {pdfExtracting ? (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    Extracting PDF with SubQ Savant…
+                  </>
+                ) : (
+                  <>
+                    <Upload className="h-3.5 w-3.5" />
+                    Upload PDF &amp; Extract Questions
+                  </>
+                )}
+                <input
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  disabled={pdfExtracting}
+                  onChange={(e) => void handlePdfFileSelect(e)}
+                  className="hidden"
+                />
+              </label>
+            </div>
+            {pdfFeedback && (
+              <p
+                className={`text-xs font-mono ${
+                  pdfFeedback.type === 'ok'
+                    ? 'text-[#2E5E3E] dark:text-[#7BB88F]'
+                    : 'text-[#B83227] dark:text-[#F08A80]'
+                }`}
+              >
+                {pdfFeedback.msg}
+              </p>
+            )}
+            {pdfExtractedQuestions.length > 0 && (
+              <div className="rounded-[20px] border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FAF8F4] dark:bg-[#241D19] p-4 space-y-3">
+                {pdfSummary && (
+                  <p className="text-xs font-medium text-[#1C1613] dark:text-[#F5F0E8]">{pdfSummary}</p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (onSaveGeneratedQuestions) {
+                        await onSaveGeneratedQuestions(pdfExtractedQuestions);
+                      } else {
+                        onImportQuestions(pdfExtractedQuestions);
+                      }
+                      onNotify?.(`Saved ${pdfExtractedQuestions.length} PDF questions to your bank.`);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#2E5E3E] text-white text-xs font-semibold press-tactile"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Save All {pdfExtractedQuestions.length} to Question Bank
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      startSession(
+                        `PDF Practice (${pdfExtractedQuestions.length} Qs)`,
+                        pdfExtractedQuestions,
+                        'cbt_mock'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#6E261A] text-white text-xs font-semibold press-tactile"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Start Timed Test Now
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="rounded-[28px] squircle border border-[#E8E0D5] dark:border-[#2E2520] bg-[#FFFFFF] dark:bg-[#1C1714] p-6 shadow-warm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
               <h2 className="font-display text-lg font-bold text-[#1C1613] dark:text-[#F5F0E8]">
@@ -1769,6 +2058,30 @@ export const PyqStudioView: React.FC<PyqStudioViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* GATE 2027 AI EXTRA QUESTIONS GENERATOR MODAL */}
+      <ExtraQuestionsModal
+        isOpen={extraModalOpen}
+        onClose={() => setExtraModalOpen(false)}
+        initialSubjectId={extraModalSubject}
+        weakSubjects={extraModalContext.weakSubjects}
+        mistakeSubtopics={extraModalContext.mistakeSubtopics}
+        existingFingerprints={extraModalContext.existingFingerprints}
+        onStartTimedTest={(questions, title) => {
+          setExtraModalOpen(false);
+          startSession(title, questions, 'cbt_mock');
+        }}
+        onSaveToBank={async (questions) => {
+          if (onSaveGeneratedQuestions) {
+            const added = await onSaveGeneratedQuestions(questions);
+            onNotify?.(`Saved ${added} AI practice question${added === 1 ? '' : 's'} to Question Bank.`);
+            return added;
+          }
+          onImportQuestions(questions);
+          onNotify?.(`Saved ${questions.length} AI practice questions to Question Bank.`);
+          return questions.length;
+        }}
+      />
     </div>
   );
 };

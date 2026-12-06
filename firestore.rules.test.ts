@@ -41,9 +41,11 @@ test('Firestore rules cover every collection in firebase-blueprint.json', () => 
     'rough_work/{docId}',
     'test_history/{testId}',
     'profile/{profileId}',
+    'generated_questions/{questionId}',
+    'ai_usage/{docId}',
   ];
 
-  assert.equal(Object.keys(blueprint.firestore).length, 21);
+  assert.equal(Object.keys(blueprint.firestore).length, 23);
   for (const sub of subcollections) {
     assert.ok(rules.includes(`match /${sub}`), `Missing match block for /${sub}`);
   }
@@ -104,4 +106,9 @@ test('Dirty Dozen security assertions are enforced in rules', () => {
   assert.ok(rules.includes('match /verified_keys/{questionId}'));
   assert.ok(rules.includes('request.query.limit != null && request.query.limit <= 5000'));
   assert.ok(!/isAdmin\s*\(/.test(rules), 'verified_keys must stay 100% open community without admin gate');
+
+  // 12. AI generated_questions, ai_usage, and WorkspaceMeta aiReasoningEffort guards
+  assert.ok(rules.includes('function isValidGeneratedQuestion('));
+  assert.ok(rules.includes('function isValidAiUsageSummary('));
+  assert.ok(rules.includes("data.aiReasoningEffort in ['low', 'high']"));
 });
